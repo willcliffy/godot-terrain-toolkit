@@ -8,7 +8,8 @@ extends Resource
 ## Quads along one side of each ring (sanitized to a multiple of 4, minimum 8).
 @export_range(8, 256, 4) var grid_resolution: int = 64:
 	set(value):
-		grid_resolution = maxi(8, value)
+		@warning_ignore("integer_division")
+		grid_resolution = maxi(8, ((value + 3) / 4) * 4)
 		emit_changed()
 
 ## Number of nested LOD rings (1 = inner grid only; each outer ring doubles cell spacing).

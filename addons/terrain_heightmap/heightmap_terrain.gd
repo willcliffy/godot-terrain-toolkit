@@ -9,6 +9,7 @@ extends Node3D
 ## adds downward edge skirts along chunk borders to hide LOD T-junction cracks.
 
 signal chunk_loaded(key: Vector2i)
+signal chunk_lod_changed(key: Vector2i, subdivisions: int)
 signal chunk_unloaded(key: Vector2i)
 signal regenerated
 
@@ -27,6 +28,7 @@ enum FiniteCollisionType {
 }
 
 const HeightmapSourceScript := preload("heightmap_source.gd")
+const DEFAULT_SLOPE_SHADER := preload("heightmap_slope.gdshader")
 
 @export_group("Source & Rendering")
 ## Heightfield data source (NoiseHeightmapSource or ImageHeightmapSource).
@@ -46,11 +48,19 @@ const HeightmapSourceScript := preload("heightmap_source.gd")
 @export var mode: Mode = Mode.STREAMED:
 	set(value):
 		mode = value
+		notify_property_list_changed()
 		update_configuration_warnings()
 ## Material applied to generated MeshInstance3D nodes.
 @export var material: Material = null:
 	set(value):
 		material = value
+		_apply_material_to_active_nodes()
+## Automatically apply the bundled slope/elevation ShaderMaterial when `material` is null.
+@export var use_default_slope_material: bool = false:
+	set(value):
+		if use_default_slope_material == value:
+			return
+		use_default_slope_material = value
 		_apply_material_to_active_nodes()
 ## UV tiling multiplier across terrain_size (FINITE) or per chunk (STREAMED).
 @export var uv_scale: Vector2 = Vector2(1.0, 1.0)
@@ -131,11 +141,15 @@ const HeightmapSourceScript := preload("heightmap_source.gd")
 ## Generate StaticBody3D colliders (HeightMapShape3D / ConcavePolygonShape3D).
 @export var generate_collision: bool = true:
 	set(value):
+		if generate_collision == value:
+			return
 		generate_collision = value
-		_reconcile_dirty = true
+		_on_collision_settings_changed()
 ## In STREAMED mode, only chunks within this radius build trimesh collision (< 0 = all).
 @export var collision_radius: float = 160.0:
 	set(value):
+		if is_equal_approx(collision_radius, value):
+			return
 		collision_radius = value
 		_reconcile_dirty = true
 ## Physics layers assigned to generated StaticBody3D terrain colliders.
@@ -179,6 +193,7 @@ var _snap_uv_scale: Vector2 = Vector2.ONE
 var _chunks: Dictionary = {}          # Vector2i -> _ChunkEntry
 var _finite_mesh_node: MeshInstance3D = null
 var _finite_body_node: StaticBody3D = null
+var _default_slope_mat: ShaderMaterial = null
 
 var _job_queue: Array[Dictionary] = []  # pending {key, subdivisions, want_collision, dist}
 var _queued_keys: Dictionary = {}       # Vector2i -> {subdivisions, want_collision}
@@ -221,6 +236,22 @@ func _process(_delta: float) -> void:
 	_upload_completed_results(viewer_xzs)
 	_reconcile_streamed(viewer_xzs)
 	_dispatch_queued_jobs()
+
+
+func _validate_property(property: Dictionary) -> void:
+	const FINITE_PROPS: PackedStringArray = [
+		"terrain_size", "use_source_bounds", "mesh_resolution", "finite_collision_type",
+	]
+	const STREAMED_PROPS: PackedStringArray = [
+		"viewer", "chunk_size", "load_radius", "unload_radius",
+		"max_subdivisions", "min_subdivisions", "lod_start_radius", "lod_end_radius",
+		"skirt_depth", "max_concurrent_jobs", "uploads_per_frame", "collision_radius",
+	]
+	var pname: String = property["name"]
+	if mode == Mode.STREAMED and pname in FINITE_PROPS:
+		property["usage"] &= ~PROPERTY_USAGE_EDITOR
+	elif mode == Mode.FINITE and pname in STREAMED_PROPS:
+		property["usage"] &= ~PROPERTY_USAGE_EDITOR
 
 
 func _get_configuration_warnings() -> PackedStringArray:
@@ -354,12 +385,48 @@ func _clear_terrain() -> void:
 	_reconcile_dirty = true
 
 
+func _effective_material() -> Material:
+	if material != null:
+		return material
+	if use_default_slope_material:
+		if _default_slope_mat == null:
+			_default_slope_mat = ShaderMaterial.new()
+			_default_slope_mat.shader = DEFAULT_SLOPE_SHADER
+		return _default_slope_mat
+	return null
+
+
 func _apply_material_to_active_nodes() -> void:
+	var mat := _effective_material()
 	if _finite_mesh_node != null and is_instance_valid(_finite_mesh_node):
-		_finite_mesh_node.material_override = material
+		_finite_mesh_node.material_override = mat
 	for entry: _ChunkEntry in _chunks.values():
 		if entry != null and entry.node != null and is_instance_valid(entry.node):
-			entry.node.material_override = material
+			entry.node.material_override = mat
+
+
+func _on_collision_settings_changed() -> void:
+	_reconcile_dirty = true
+	if not is_inside_tree():
+		return
+	if mode == Mode.FINITE and _finite_mesh_node != null and is_instance_valid(_finite_mesh_node):
+		if not generate_collision:
+			if _finite_body_node != null and is_instance_valid(_finite_body_node):
+				if _finite_body_node.get_parent() == self:
+					remove_child(_finite_body_node)
+				_finite_body_node.free()
+				_finite_body_node = null
+		elif _finite_body_node == null and _source_snapshot != null:
+			_attach_finite_collision(_effective_finite_bounds(), _finite_mesh_node.mesh)
+		return
+	if mode == Mode.STREAMED:
+		if not generate_collision:
+			for entry: _ChunkEntry in _chunks.values():
+				if entry != null and entry.has_collision:
+					_strip_chunk_collision(entry)
+		else:
+			var viewer_xzs := _resolve_viewer_positions()
+			_reconcile_streamed(viewer_xzs)
 
 
 func _sync_collision_layers() -> void:
@@ -386,21 +453,23 @@ func _wait_and_clear_tasks() -> void:
 	_key_seq.clear()
 
 
-func _effective_finite_size() -> Vector2:
+func _effective_finite_bounds() -> Rect2:
 	if use_source_bounds and _source_snapshot != null:
 		var bounds := _source_snapshot.get_bounds_rect()
 		if bounds.has_area():
-			return bounds.size
-	return Vector2(maxf(terrain_size.x, 1.0), maxf(terrain_size.y, 1.0))
+			return bounds
+	var sz := Vector2(maxf(terrain_size.x, 1.0), maxf(terrain_size.y, 1.0))
+	return Rect2(-sz * 0.5, sz)
 
 
 func _build_finite() -> void:
-	var size := _effective_finite_size()
+	var bounds := _effective_finite_bounds()
+	var size := bounds.size
+	var center := bounds.get_center()
 	var w := maxi(2, mesh_resolution.x)
 	var h := maxi(2, mesh_resolution.y)
-	var origin := Vector2(-size.x * 0.5, -size.y * 0.5)
 	var data := _build_grid_arrays(
-		origin, size, w - 1, h - 1, 0.0, uv_scale,
+		bounds.position, size, w - 1, h - 1, 0.0, uv_scale,
 		generate_collision and finite_collision_type == FiniteCollisionType.TRIMESH,
 		_source_snapshot, true
 	)
@@ -408,39 +477,58 @@ func _build_finite() -> void:
 	var mesh := _arrays_to_mesh(data)
 	var mi := MeshInstance3D.new()
 	mi.name = "TerrainMesh"
+	mi.position = Vector3(center.x, 0.0, center.y)
 	mi.mesh = mesh
-	if material != null:
-		mi.material_override = material
+	var eff_mat := _effective_material()
+	if eff_mat != null:
+		mi.material_override = eff_mat
 	add_child(mi)
 	_finite_mesh_node = mi
 
 	if generate_collision:
-		var body := StaticBody3D.new()
-		body.name = "TerrainBody"
-		body.collision_layer = collision_layer
-		body.collision_mask = collision_mask
-
-		var col := CollisionShape3D.new()
-		col.name = "TerrainCollision"
-		if finite_collision_type == FiniteCollisionType.HEIGHTMAP_SHAPE:
-			var w_s := maxi(2, roundi(size.x) + 1)
-			var h_s := maxi(2, roundi(size.y) + 1)
-			col.shape = _build_heightmap_shape(_source_snapshot, size, w_s, h_s)
-			var sx := size.x / float(w_s - 1)
-			var sz := size.y / float(h_s - 1)
-			if not is_equal_approx(sx, 1.0) or not is_equal_approx(sz, 1.0):
-				col.scale = Vector3(sx, 1.0, sz)
-		else:
-			var tri := ConcavePolygonShape3D.new()
-			tri.set_faces(data["collision_faces"])
-			col.shape = tri
-
-		body.add_child(col)
-		add_child(body)
-		_finite_body_node = body
+		_attach_finite_collision(bounds, mesh, data["collision_faces"])
 
 
-static func _build_heightmap_shape(src: HeightmapSourceScript, size: Vector2, w: int, h: int) -> HeightMapShape3D:
+func _attach_finite_collision(bounds: Rect2, mesh: ArrayMesh, prebuilt_faces: PackedVector3Array = PackedVector3Array()) -> void:
+	var size := bounds.size
+	var center := bounds.get_center()
+	var body := StaticBody3D.new()
+	body.name = "TerrainBody"
+	body.position = Vector3(center.x, 0.0, center.y)
+	body.collision_layer = collision_layer
+	body.collision_mask = collision_mask
+
+	var col := CollisionShape3D.new()
+	col.name = "TerrainCollision"
+	if finite_collision_type == FiniteCollisionType.HEIGHTMAP_SHAPE:
+		var w_s := maxi(2, roundi(size.x) + 1)
+		var h_s := maxi(2, roundi(size.y) + 1)
+		col.shape = _build_heightmap_shape(_source_snapshot, bounds, w_s, h_s)
+		var sx := size.x / float(w_s - 1)
+		var sz := size.y / float(h_s - 1)
+		if not is_equal_approx(sx, 1.0) or not is_equal_approx(sz, 1.0):
+			col.scale = Vector3(sx, 1.0, sz)
+	else:
+		var tri := ConcavePolygonShape3D.new()
+		if not prebuilt_faces.is_empty():
+			tri.set_faces(prebuilt_faces)
+		elif mesh != null and mesh.get_surface_count() > 0:
+			var arr := mesh.surface_get_arrays(0)
+			var verts: PackedVector3Array = arr[Mesh.ARRAY_VERTEX]
+			var indices: PackedInt32Array = arr[Mesh.ARRAY_INDEX]
+			var faces := PackedVector3Array()
+			faces.resize(indices.size())
+			for i in indices.size():
+				faces[i] = verts[indices[i]]
+			tri.set_faces(faces)
+		col.shape = tri
+
+	body.add_child(col)
+	add_child(body)
+	_finite_body_node = body
+
+
+static func _build_heightmap_shape(src: HeightmapSourceScript, bounds: Rect2, w: int, h: int) -> HeightMapShape3D:
 	var shape := HeightMapShape3D.new()
 	shape.map_width = w
 	shape.map_depth = h
@@ -448,11 +536,11 @@ static func _build_heightmap_shape(src: HeightmapSourceScript, size: Vector2, w:
 	data.resize(w * h)
 	for zi in h:
 		var v := float(zi) / float(h - 1)
-		var wz := (v - 0.5) * size.y
+		var wz := bounds.position.y + v * bounds.size.y
 		var row := zi * w
 		for xi in w:
 			var u := float(xi) / float(w - 1)
-			var wx := (u - 0.5) * size.x
+			var wx := bounds.position.x + u * bounds.size.x
 			data[row + xi] = src.sample_height(wx, wz)
 	shape.map_data = data
 	return shape
@@ -587,6 +675,8 @@ func _reconcile_streamed(viewer_xzs: Array[Vector2]) -> void:
 						continue
 					if existing.has_collision and not want_col:
 						_strip_chunk_collision(existing)
+						continue
+					if not existing.has_collision and want_col and _attach_streamed_collision_from_mesh(existing):
 						continue
 
 				if _in_flight.has(key):
@@ -723,43 +813,67 @@ func _apply_chunk_payload(item: Dictionary) -> void:
 	var data: Dictionary = item["data"]
 
 	var existing: _ChunkEntry = _chunks.get(key)
-	if existing == null:
+	var is_new := existing == null
+	var old_subdivs := -1 if is_new else existing.subdivisions
+	var eff_mat := _effective_material()
+	if is_new:
 		existing = _ChunkEntry.new()
 		var mi := MeshInstance3D.new()
 		mi.name = "Chunk_%d_%d" % [key.x, key.y]
 		mi.position = Vector3(float(key.x) * _snap_chunk_size, 0.0, float(key.y) * _snap_chunk_size)
-		if material != null:
-			mi.material_override = material
+		if eff_mat != null:
+			mi.material_override = eff_mat
 		add_child(mi)
 		existing.node = mi
 		_chunks[key] = existing
-	else:
-		if material != null:
-			existing.node.material_override = material
+	elif eff_mat != null:
+		existing.node.material_override = eff_mat
 
 	existing.node.mesh = _arrays_to_mesh(data)
 	existing.subdivisions = subdivs
 
 	if want_col:
-		if existing.body == null:
-			var body := StaticBody3D.new()
-			body.name = "Body"
-			body.collision_layer = collision_layer
-			body.collision_mask = collision_mask
-			var col := CollisionShape3D.new()
-			col.name = "Collision"
-			body.add_child(col)
-			existing.node.add_child(body)
-			existing.body = body
-		var tri := ConcavePolygonShape3D.new()
-		tri.set_faces(data["collision_faces"])
-		var col_node := existing.body.get_node("Collision") as CollisionShape3D
-		col_node.shape = tri
-		existing.has_collision = true
+		_attach_collision_faces(existing, data["collision_faces"])
 	else:
 		_strip_chunk_collision(existing)
 
-	chunk_loaded.emit(key)
+	if is_new:
+		chunk_loaded.emit(key)
+	elif old_subdivs != subdivs:
+		chunk_lod_changed.emit(key, subdivs)
+
+
+func _attach_collision_faces(entry: _ChunkEntry, faces: PackedVector3Array) -> void:
+	if entry.body == null:
+		var body := StaticBody3D.new()
+		body.name = "Body"
+		body.collision_layer = collision_layer
+		body.collision_mask = collision_mask
+		var col := CollisionShape3D.new()
+		col.name = "Collision"
+		body.add_child(col)
+		entry.node.add_child(body)
+		entry.body = body
+	var tri := ConcavePolygonShape3D.new()
+	tri.set_faces(faces)
+	var col_node := entry.body.get_node("Collision") as CollisionShape3D
+	col_node.shape = tri
+	entry.has_collision = true
+
+
+func _attach_streamed_collision_from_mesh(entry: _ChunkEntry) -> bool:
+	if entry.node == null or entry.node.mesh == null or entry.node.mesh.get_surface_count() == 0:
+		return false
+	var arr := entry.node.mesh.surface_get_arrays(0)
+	var verts: PackedVector3Array = arr[Mesh.ARRAY_VERTEX]
+	var indices: PackedInt32Array = arr[Mesh.ARRAY_INDEX]
+	var top_idx_count := mini(entry.subdivisions * entry.subdivisions * 6, indices.size())
+	var faces := PackedVector3Array()
+	faces.resize(top_idx_count)
+	for i in top_idx_count:
+		faces[i] = verts[indices[i]]
+	_attach_collision_faces(entry, faces)
+	return true
 
 
 func _strip_chunk_collision(entry: _ChunkEntry) -> void:

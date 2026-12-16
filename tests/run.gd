@@ -15,6 +15,7 @@ func _initialize() -> void:
 
 
 func _run_all() -> void:
+	await process_frame
 	var filter := ""
 	var self_check := false
 	var self_check_fail := false

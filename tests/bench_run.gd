@@ -12,6 +12,7 @@ func _initialize() -> void:
 
 
 func _run_all() -> void:
+	await process_frame
 	var filter := ""
 	var out_path := ""
 	for arg in OS.get_cmdline_user_args():

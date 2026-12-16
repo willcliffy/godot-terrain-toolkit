@@ -34,12 +34,8 @@ func test_quantized_snapping_invariance() -> void:
 	terrain.update_clipmap()
 	assert_near(mi.position.x, 8.0, 1e-4, "snapped X = 8.0")
 	assert_near(mi.position.z, -16.0, 1e-4, "snapped Z = -16.0")
-
-	var mat := terrain.get_shader_material()
-	var offset: Variant = mat.get_shader_parameter("world_offset")
-	assert_true(offset is Vector2, "world_offset shader param is Vector2")
-	assert_near((offset as Vector2).x, 8.0, 1e-4, "shader world_offset.x matches snap")
-	assert_near((offset as Vector2).y, -16.0, 1e-4, "shader world_offset.y matches snap")
+	assert_near(mi.global_position.x, 8.0, 1e-4, "global snapped X = 8.0")
+	assert_near(mi.global_position.z, -16.0, 1e-4, "global snapped Z = -16.0")
 
 
 func test_surface_height_determinism_and_accuracy() -> void:

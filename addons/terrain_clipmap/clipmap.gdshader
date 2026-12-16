@@ -2,8 +2,7 @@ shader_type spatial;
 render_mode cull_back, diffuse_burley, specular_schlick_ggx;
 
 // Heightmap & clipmap displacement parameters (kept in sync by ClipmapTerrain)
-uniform sampler2D heightmap : filter_linear, repeat_enable;
-uniform vec2 world_offset = vec2(0.0);
+uniform sampler2D heightmap : filter_linear_mipmap, repeat_enable;
 uniform float height_scale = 28.0;
 uniform float height_offset = 0.0;
 uniform float world_uv_scale = 0.0025;
@@ -36,8 +35,7 @@ vec3 _ring_debug_color(int idx) {
 
 
 void vertex() {
-	// world_offset tracks the snapped XZ mesh origin; MODEL_MATRIX handles both
-	// snapped mesh translation and any parent ClipmapTerrain world placement.
+	// MODEL_MATRIX includes the snapped XZ mesh translation and parent ClipmapTerrain placement.
 	vec2 world_xz = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xz;
 	vec2 hm_uv = world_xz * world_uv_scale;
 	float h = textureLod(heightmap, hm_uv, 0.0).r;

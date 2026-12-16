@@ -112,8 +112,6 @@ var _built_height_margin: float = -1.0
 var _has_collision: bool = false
 var _collision_center: Vector2 = Vector2.ZERO
 var _last_snap_xz: Vector2 = Vector2(INF, INF)
-var _last_world_offset: Vector2 = Vector2(INF, INF)
-var _last_synced_mat: ShaderMaterial
 var _mesh_dirty: bool = true
 var _cache_dirty: bool = true
 var _collision_dirty: bool = true
@@ -137,6 +135,9 @@ func _get_configuration_warnings() -> PackedStringArray:
 		warnings.append("ClipmapSettings.heightmap is null; an internal procedural fallback noise texture will be used.")
 	if viewer == null:
 		warnings.append("viewer is unset; runtime tracks the active Camera3D while editor updates pause.")
+	if not transform.basis.get_rotation_quaternion().is_equal_approx(Quaternion.IDENTITY) \
+			or not (is_equal_approx(scale.x, scale.y) and is_equal_approx(scale.x, scale.z)):
+		warnings.append("Non-identity rotation or non-uniform scale shifts GPU clipmap vertices relative to surface_height(x, z).")
 	return warnings
 
 
@@ -174,14 +175,6 @@ func update_clipmap(force_collision: bool = false) -> void:
 	if snap_xz != _last_snap_xz:
 		_last_snap_xz = snap_xz
 		_mesh_instance.position = Vector3(snap_xz.x, 0.0, snap_xz.y)
-
-	var mat := get_shader_material()
-	if mat != null:
-		var world_offset := _origin_xz() + snap_xz
-		if mat != _last_synced_mat or world_offset != _last_world_offset:
-			_last_synced_mat = mat
-			_last_world_offset = world_offset
-			mat.set_shader_parameter("world_offset", world_offset)
 
 	var s := _active_settings()
 	if generate_collision:
@@ -334,10 +327,6 @@ func _required_height_margin(s: ClipmapSettings) -> float:
 	return maxf(absf(s.height_scale) * 2.0 + absf(s.height_offset) + 32.0, 128.0)
 
 
-func _origin_xz() -> Vector2:
-	return Vector2(global_position.x, global_position.z) if is_inside_tree() else Vector2(position.x, position.z)
-
-
 func _rebuild_mesh() -> void:
 	var s := _active_settings()
 	var res := s.effective_grid_resolution()
@@ -381,11 +370,6 @@ func _sync_material() -> void:
 	mat.set_shader_parameter("height_offset", s.height_offset)
 	mat.set_shader_parameter("world_uv_scale", s.world_uv_scale)
 	mat.set_shader_parameter("debug_lod_rings", s.debug_lod_rings)
-	var snap_xz := Vector2.ZERO if _last_snap_xz.x == INF else _last_snap_xz
-	var world_offset := _origin_xz() + snap_xz
-	mat.set_shader_parameter("world_offset", world_offset)
-	_last_synced_mat = mat
-	_last_world_offset = world_offset
 	if _mesh_instance != null:
 		_mesh_instance.material_override = mat
 

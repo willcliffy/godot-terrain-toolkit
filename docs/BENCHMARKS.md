@@ -87,4 +87,14 @@ Workload: `20x6x20` grid, `chunk_size = (7, 6, 7)`, `steps_per_frame = 60`, `sho
 
 ## R6/R7: `terrain_heightmap` & `terrain_clipmap` Baselines
 
-*Pending execution of R6/R7.*
+### `terrain_heightmap` (`tests/heightmap/bench_heightmap.gd`)
+| Workload | Metrics |
+| :--- | :--- |
+| **`heightmap_finite_129x129`** (`200x200 m`, `129x129` verts, `HeightMapShape3D`) | `median = 26.29 ms`, `p95 = 26.34 ms`, `max = 26.34 ms`, `20k surface_height() = 8.53 ms` |
+| **`heightmap_streamed_flyover`** (`50` steps, `load_radius = 192 m`, `uploads_per_frame = 4`) | `median = 6.90 ms`, `p95 = 6.92 ms`, `max = 6.93 ms`, `wall_ms = 427.81 ms` (`62` chunks) |
+
+### `terrain_clipmap` (`tests/clipmap/bench_clipmap.gd`)
+| Workload | Metrics |
+| :--- | :--- |
+| **`clipmap_regenerate_res64_r5`** (`grid_resolution = 64`, `ring_count = 5`, `HeightMapShape3D`) | Cold mesh build `max = 26.20 ms`, cached rebuild `median = 3.08 ms`, `20k surface_height() = 20.45 ms` |
+| **`clipmap_rolling_update`** (`32` rolling snaps + collision updates, `65x65` shape) | `median = 3.06 ms`, `p95 = 3.30 ms`, `max = 3.40 ms` (`mean = 2.99 ms`) |
