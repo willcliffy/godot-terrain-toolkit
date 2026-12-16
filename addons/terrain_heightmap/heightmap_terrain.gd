@@ -30,21 +30,36 @@ const HeightmapSourceScript := preload("heightmap_source.gd")
 
 @export_group("Source & Rendering")
 ## Heightfield data source (NoiseHeightmapSource or ImageHeightmapSource).
-@export var source: HeightmapSourceScript = null
+@export var source: HeightmapSourceScript = null:
+	set(value):
+		source = value
+		update_configuration_warnings()
 ## Terrain generation mode: FINITE single mesh or STREAMED LOD chunks.
-@export var mode: Mode = Mode.STREAMED
+@export var mode: Mode = Mode.STREAMED:
+	set(value):
+		mode = value
+		update_configuration_warnings()
 ## Material applied to generated MeshInstance3D nodes.
-@export var material: Material = null
+@export var material: Material = null:
+	set(value):
+		material = value
+		_apply_material_to_active_nodes()
 ## UV tiling multiplier across terrain_size (FINITE) or per chunk (STREAMED).
 @export var uv_scale: Vector2 = Vector2(1.0, 1.0)
 
 @export_group("Finite Mode")
 ## World-space XZ extent when `source` is unbounded or `use_source_bounds` is false.
-@export var terrain_size: Vector2 = Vector2(100.0, 100.0)
+@export var terrain_size: Vector2 = Vector2(100.0, 100.0):
+	set(value):
+		terrain_size = value
+		update_configuration_warnings()
 ## Automatically adopt `source.get_bounds_rect().size` in FINITE mode when non-empty.
 @export var use_source_bounds: bool = true
 ## Vertex grid dimensions (width x depth) for the single FINITE ArrayMesh.
-@export var mesh_resolution: Vector2i = Vector2i(65, 65)
+@export var mesh_resolution: Vector2i = Vector2i(65, 65):
+	set(value):
+		mesh_resolution = value
+		update_configuration_warnings()
 ## Collider shape type built in FINITE mode when `generate_collision` is enabled.
 @export var finite_collision_type: FiniteCollisionType = FiniteCollisionType.HEIGHTMAP_SHAPE
 
@@ -52,19 +67,46 @@ const HeightmapSourceScript := preload("heightmap_source.gd")
 ## Nodes to stream chunks around. Falls back to active Camera3D or origin if empty.
 @export var viewers: Array[Node3D] = []
 ## World-space width/depth of each square streamed chunk.
-@export_range(4.0, 512.0, 1.0) var chunk_size: float = 48.0
+@export_range(4.0, 512.0, 1.0) var chunk_size: float = 48.0:
+	set(value):
+		chunk_size = value
+		update_configuration_warnings()
 ## Horizontal radius around viewers within which chunks are loaded.
-@export_range(16.0, 4096.0, 1.0) var load_radius: float = 192.0
+@export_range(16.0, 4096.0, 1.0) var load_radius: float = 192.0:
+	set(value):
+		load_radius = value
+		_reconcile_dirty = true
+		update_configuration_warnings()
 ## Horizontal radius beyond which loaded chunks are freed (>= load_radius for hysteresis).
-@export_range(16.0, 4096.0, 1.0) var unload_radius: float = 256.0
+@export_range(16.0, 4096.0, 1.0) var unload_radius: float = 256.0:
+	set(value):
+		unload_radius = value
+		_reconcile_dirty = true
+		update_configuration_warnings()
 ## Subdivisions per chunk edge at close range (`<= lod_start_radius`).
-@export_range(2, 128, 1) var max_subdivisions: int = 32
+@export_range(2, 128, 1) var max_subdivisions: int = 32:
+	set(value):
+		max_subdivisions = value
+		_reconcile_dirty = true
+		update_configuration_warnings()
 ## Subdivisions per chunk edge at far range (`>= lod_end_radius`).
-@export_range(2, 64, 1) var min_subdivisions: int = 4
+@export_range(2, 64, 1) var min_subdivisions: int = 4:
+	set(value):
+		min_subdivisions = value
+		_reconcile_dirty = true
+		update_configuration_warnings()
 ## Distance at which subdivision count starts stepping down from `max_subdivisions`.
-@export_range(0.0, 2048.0, 1.0) var lod_start_radius: float = 64.0
+@export_range(0.0, 2048.0, 1.0) var lod_start_radius: float = 64.0:
+	set(value):
+		lod_start_radius = value
+		_reconcile_dirty = true
+		update_configuration_warnings()
 ## Distance at which subdivision count reaches `min_subdivisions`.
-@export_range(1.0, 4096.0, 1.0) var lod_end_radius: float = 200.0
+@export_range(1.0, 4096.0, 1.0) var lod_end_radius: float = 200.0:
+	set(value):
+		lod_end_radius = value
+		_reconcile_dirty = true
+		update_configuration_warnings()
 ## Downward skirt depth on chunk borders (world units) to conceal LOD cracks (0 = off).
 @export_range(0.0, 64.0, 0.25) var skirt_depth: float = 4.0
 ## Max concurrent WorkerThreadPool tasks (0 = automatic based on CPU count).
@@ -74,11 +116,25 @@ const HeightmapSourceScript := preload("heightmap_source.gd")
 
 @export_group("Collision")
 ## Generate StaticBody3D colliders (HeightMapShape3D / ConcavePolygonShape3D).
-@export var generate_collision: bool = true
+@export var generate_collision: bool = true:
+	set(value):
+		generate_collision = value
+		_reconcile_dirty = true
 ## In STREAMED mode, only chunks within this radius build trimesh collision (< 0 = all).
-@export var collision_radius: float = 160.0
-@export_flags_3d_physics var collision_layer: int = 1
-@export_flags_3d_physics var collision_mask: int = 1
+@export var collision_radius: float = 160.0:
+	set(value):
+		collision_radius = value
+		_reconcile_dirty = true
+## Physics layers assigned to generated StaticBody3D terrain colliders.
+@export_flags_3d_physics var collision_layer: int = 1:
+	set(value):
+		collision_layer = value
+		_sync_collision_layers()
+## Physics layers scanned by generated StaticBody3D terrain colliders.
+@export_flags_3d_physics var collision_mask: int = 1:
+	set(value):
+		collision_mask = value
+		_sync_collision_layers()
 
 @export_group("Editor")
 ## Generate an initial preview when opened in the Godot editor.
@@ -102,6 +158,9 @@ class _ChunkEntry:
 
 var _generation_id: int = 0
 var _source_snapshot: HeightmapSourceScript = null
+var _snap_chunk_size: float = 48.0
+var _snap_skirt_depth: float = 4.0
+var _snap_uv_scale: Vector2 = Vector2.ONE
 var _chunks: Dictionary = {}          # Vector2i -> _ChunkEntry
 var _finite_mesh_node: MeshInstance3D = null
 var _finite_body_node: StaticBody3D = null
@@ -113,6 +172,8 @@ var _key_seq: Dictionary = {}           # Vector2i -> int (latest requested seq 
 var _tasks: Array[int] = []             # active WorkerThreadPool task IDs
 var _results: Array[Dictionary] = []    # completed payloads from worker threads
 var _results_mutex := Mutex.new()
+var _last_viewer_xzs: Array[Vector2] = []
+var _reconcile_dirty: bool = true
 
 
 func _ready() -> void:
@@ -132,9 +193,10 @@ func _process(_delta: float) -> void:
 	if mode != Mode.STREAMED or _source_snapshot == null:
 		return
 
+	var viewer_xzs := _resolve_viewer_positions()
 	_reap_completed_tasks()
-	_upload_completed_results()
-	_reconcile_streamed()
+	_upload_completed_results(viewer_xzs)
+	_reconcile_streamed(viewer_xzs)
 	_dispatch_queued_jobs()
 
 
@@ -142,8 +204,20 @@ func _get_configuration_warnings() -> PackedStringArray:
 	var warnings := PackedStringArray()
 	if source == null:
 		warnings.append("Assign a HeightmapSource (NoiseHeightmapSource or ImageHeightmapSource).")
-	if mode == Mode.STREAMED and unload_radius < load_radius:
-		warnings.append("unload_radius should be >= load_radius for streaming hysteresis.")
+	if mode == Mode.FINITE:
+		if terrain_size.x <= 0.0 or terrain_size.y <= 0.0:
+			warnings.append("terrain_size components must be > 0 in FINITE mode.")
+		if mesh_resolution.x < 2 or mesh_resolution.y < 2:
+			warnings.append("mesh_resolution must be at least (2, 2) in FINITE mode.")
+	else:
+		if chunk_size <= 0.0:
+			warnings.append("chunk_size must be > 0 in STREAMED mode.")
+		if unload_radius < load_radius:
+			warnings.append("unload_radius should be >= load_radius for streaming hysteresis.")
+		if min_subdivisions > max_subdivisions:
+			warnings.append("min_subdivisions should be <= max_subdivisions.")
+		if lod_end_radius < lod_start_radius:
+			warnings.append("lod_end_radius should be >= lod_start_radius.")
 	return warnings
 
 
@@ -151,11 +225,14 @@ func _get_configuration_warnings() -> PackedStringArray:
 func add_viewer(node: Node3D) -> void:
 	if node != null and node not in viewers:
 		viewers.append(node)
+		_reconcile_dirty = true
 
 
 ## Removes a viewer Node3D from STREAMED mode tracking.
 func remove_viewer(node: Node3D) -> void:
-	viewers.erase(node)
+	if node in viewers:
+		viewers.erase(node)
+		_reconcile_dirty = true
 
 
 ## Returns terrain surface height Y at terrain-local coordinates `(x, z)`.
@@ -196,7 +273,8 @@ func regenerate() -> void:
 		return
 
 	if source == null:
-		push_warning("HeightmapTerrain: no HeightmapSource assigned — skipping generation.")
+		if not Engine.is_editor_hint():
+			push_warning("HeightmapTerrain: no HeightmapSource assigned — skipping generation.")
 		_source_snapshot = null
 		return
 
@@ -205,13 +283,19 @@ func regenerate() -> void:
 		push_error("HeightmapTerrain: source.snapshot() returned null.")
 		return
 
+	_snap_chunk_size = maxf(chunk_size, 0.5)
+	_snap_skirt_depth = maxf(skirt_depth, 0.0)
+	_snap_uv_scale = uv_scale
+	_reconcile_dirty = true
+
 	if mode == Mode.FINITE:
 		set_process(false)
 		_build_finite()
 		terrain_regenerated.emit()
 	else:
 		set_process(not Engine.is_editor_hint() or debug_stream_in_editor)
-		_reconcile_streamed()
+		var viewer_xzs := _resolve_viewer_positions()
+		_reconcile_streamed(viewer_xzs)
 		if Engine.is_editor_hint() and not debug_stream_in_editor:
 			_build_streamed_sync_preview()
 		else:
@@ -221,12 +305,42 @@ func regenerate() -> void:
 
 func _clear_terrain() -> void:
 	_wait_and_clear_tasks()
+	for entry: _ChunkEntry in _chunks.values():
+		if entry != null and entry.node != null and is_instance_valid(entry.node):
+			if entry.node.get_parent() == self:
+				remove_child(entry.node)
+			entry.node.free()
 	_chunks.clear()
+	if _finite_mesh_node != null and is_instance_valid(_finite_mesh_node):
+		if _finite_mesh_node.get_parent() == self:
+			remove_child(_finite_mesh_node)
+		_finite_mesh_node.free()
 	_finite_mesh_node = null
+	if _finite_body_node != null and is_instance_valid(_finite_body_node):
+		if _finite_body_node.get_parent() == self:
+			remove_child(_finite_body_node)
+		_finite_body_node.free()
 	_finite_body_node = null
-	for child in get_children():
-		remove_child(child)
-		child.free()
+	_last_viewer_xzs.clear()
+	_reconcile_dirty = true
+
+
+func _apply_material_to_active_nodes() -> void:
+	if _finite_mesh_node != null and is_instance_valid(_finite_mesh_node):
+		_finite_mesh_node.material_override = material
+	for entry: _ChunkEntry in _chunks.values():
+		if entry != null and entry.node != null and is_instance_valid(entry.node):
+			entry.node.material_override = material
+
+
+func _sync_collision_layers() -> void:
+	if _finite_body_node != null and is_instance_valid(_finite_body_node):
+		_finite_body_node.collision_layer = collision_layer
+		_finite_body_node.collision_mask = collision_mask
+	for entry: _ChunkEntry in _chunks.values():
+		if entry != null and entry.body != null and is_instance_valid(entry.body):
+			entry.body.collision_layer = collision_layer
+			entry.body.collision_mask = collision_mask
 
 
 func _wait_and_clear_tasks() -> void:
@@ -322,10 +436,10 @@ func _build_streamed_sync_preview() -> void:
 		_queued_keys.erase(key)
 		var subdivs: int = job["subdivisions"]
 		var want_col: bool = job["want_collision"]
-		var origin := Vector2(float(key.x) * chunk_size, float(key.y) * chunk_size)
+		var origin := Vector2(float(key.x) * _snap_chunk_size, float(key.y) * _snap_chunk_size)
 		var data := _build_grid_arrays(
-			origin, Vector2(chunk_size, chunk_size), subdivs, subdivs,
-			skirt_depth, uv_scale, want_col, _source_snapshot, false
+			origin, Vector2(_snap_chunk_size, _snap_chunk_size), subdivs, subdivs,
+			_snap_skirt_depth, _snap_uv_scale, want_col, _source_snapshot, false
 		)
 		_apply_chunk_payload({
 			"gen_id": _generation_id,
@@ -355,7 +469,7 @@ func _resolve_viewer_positions() -> Array[Vector2]:
 
 
 func _chunk_center_xz(key: Vector2i) -> Vector2:
-	return Vector2((float(key.x) + 0.5) * chunk_size, (float(key.y) + 0.5) * chunk_size)
+	return Vector2((float(key.x) + 0.5) * _snap_chunk_size, (float(key.y) + 0.5) * _snap_chunk_size)
 
 
 static func _min_distance(point: Vector2, targets: Array[Vector2]) -> float:
@@ -384,8 +498,12 @@ func _subdivisions_for_distance(dist: float) -> int:
 	return clampi(quantized, lo, hi)
 
 
-func _reconcile_streamed() -> void:
-	var viewer_xzs := _resolve_viewer_positions()
+func _reconcile_streamed(viewer_xzs: Array[Vector2]) -> void:
+	if not _reconcile_dirty and viewer_xzs == _last_viewer_xzs:
+		return
+	_reconcile_dirty = false
+	_last_viewer_xzs = viewer_xzs.duplicate()
+
 	var eff_load := maxf(load_radius, 1.0)
 	var eff_unload := maxf(unload_radius, eff_load)
 
@@ -410,11 +528,12 @@ func _reconcile_streamed() -> void:
 
 	# 3. Enqueue chunks within load_radius that are missing or need LOD/collision update.
 	var seen: Dictionary = {}
+	var queue_dirty := false
 	for vp in viewer_xzs:
-		var min_cx := floori((vp.x - eff_load) / chunk_size) - 1
-		var max_cx := ceili((vp.x + eff_load) / chunk_size)
-		var min_cz := floori((vp.y - eff_load) / chunk_size) - 1
-		var max_cz := ceili((vp.y + eff_load) / chunk_size)
+		var min_cx := floori((vp.x - eff_load) / _snap_chunk_size) - 1
+		var max_cx := ceili((vp.x + eff_load) / _snap_chunk_size)
+		var min_cz := floori((vp.y - eff_load) / _snap_chunk_size) - 1
+		var max_cz := ceili((vp.y + eff_load) / _snap_chunk_size)
 		for cz in range(min_cz, max_cz + 1):
 			for cx in range(min_cx, max_cx + 1):
 				var key := Vector2i(cx, cz)
@@ -453,6 +572,7 @@ func _reconcile_streamed() -> void:
 							job["dist"] = dist
 							break
 					_queued_keys[key] = {"subdivisions": target_subdivs, "want_collision": want_col}
+					queue_dirty = true
 					continue
 
 				_job_queue.append({
@@ -462,8 +582,9 @@ func _reconcile_streamed() -> void:
 					"dist": dist,
 				})
 				_queued_keys[key] = {"subdivisions": target_subdivs, "want_collision": want_col}
+				queue_dirty = true
 
-	if _job_queue.size() > 1:
+	if queue_dirty and _job_queue.size() > 1:
 		_job_queue.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
 			return float(a["dist"]) < float(b["dist"])
 		)
@@ -488,9 +609,9 @@ func _dispatch_queued_jobs() -> void:
 			"key": key,
 			"subdivisions": subdivs,
 			"want_collision": want_col,
-			"chunk_size": chunk_size,
-			"skirt_depth": skirt_depth,
-			"uv_scale": uv_scale,
+			"chunk_size": _snap_chunk_size,
+			"skirt_depth": _snap_skirt_depth,
+			"uv_scale": _snap_uv_scale,
 			"source": _source_snapshot,
 		}
 		var tid := WorkerThreadPool.add_task(_worker_build_chunk.bind(payload))
@@ -533,9 +654,8 @@ func _reap_completed_tasks() -> void:
 		i -= 1
 
 
-func _upload_completed_results() -> void:
+func _upload_completed_results(viewer_xzs: Array[Vector2]) -> void:
 	var uploaded := 0
-	var viewer_xzs := _resolve_viewer_positions()
 	var eff_unload := maxf(unload_radius, maxf(load_radius, 1.0))
 
 	while uploaded < uploads_per_frame:
@@ -573,7 +693,7 @@ func _apply_chunk_payload(item: Dictionary) -> void:
 		existing = _ChunkEntry.new()
 		var mi := MeshInstance3D.new()
 		mi.name = "Chunk_%d_%d" % [key.x, key.y]
-		mi.position = Vector3(float(key.x) * chunk_size, 0.0, float(key.y) * chunk_size)
+		mi.position = Vector3(float(key.x) * _snap_chunk_size, 0.0, float(key.y) * _snap_chunk_size)
 		if material != null:
 			mi.material_override = material
 		add_child(mi)
@@ -620,6 +740,7 @@ func _strip_chunk_collision(entry: _ChunkEntry) -> void:
 func _unload_chunk(key: Vector2i) -> void:
 	var entry: _ChunkEntry = _chunks.get(key)
 	_chunks.erase(key)
+	_key_seq.erase(key)
 	if entry != null and entry.node != null and is_instance_valid(entry.node):
 		if entry.node.get_parent() == self:
 			remove_child(entry.node)
@@ -640,8 +761,8 @@ static func _arrays_to_mesh(data: Dictionary) -> ArrayMesh:
 
 
 ## Pure static mesh/collision array builder safe to execute on WorkerThreadPool.
-## Vertices are generated in local space relative to `local_offset` (origin for
-## streamed chunks so vertex coordinates start at (0, y, 0); centered for finite).
+## Vertices are generated in chunk-local space starting at `(0, y, 0)` when
+## `centered_local` is false, or centered at `(0, y, 0)` when `centered_local` is true.
 static func _build_grid_arrays(
 	world_origin: Vector2,
 	area_size: Vector2,
@@ -677,20 +798,36 @@ static func _build_grid_arrays(
 	var step_z := area_size.y / float(cells_z)
 	var base_local := -area_size * 0.5 if centered_local else Vector2.ZERO
 
+	# Sample height grid with a 1-ring border halo so finite-difference normals
+	# reuse sampled vertices instead of calling sample_height() 5x per vertex.
+	var gw := w + 2
+	var gh := h + 2
+	var heights := PackedFloat32Array()
+	heights.resize(gw * gh)
+	for gzi in gh:
+		var wz := world_origin.y + float(gzi - 1) * step_z
+		var row := gzi * gw
+		for gxi in gw:
+			var wx := world_origin.x + float(gxi - 1) * step_x
+			heights[row + gxi] = src.sample_height(wx, wz)
+
+	var inv_2dx := 0.5 / maxf(step_x, 0.0001)
+	var inv_2dz := 0.5 / maxf(step_z, 0.0001)
 	for zi in h:
 		var v := float(zi) / float(cells_z)
 		var lz := base_local.y + v * area_size.y
-		var wz := world_origin.y + v * area_size.y
 		var row := zi * w
+		var hrow := (zi + 1) * gw
 		for xi in w:
 			var u := float(xi) / float(cells_x)
 			var lx := base_local.x + u * area_size.x
-			var wx := world_origin.x + u * area_size.x
 			var vi := row + xi
+			var hi := hrow + (xi + 1)
 
-			var y := src.sample_height(wx, wz)
-			verts[vi] = Vector3(lx, y, lz)
-			normals[vi] = src.sample_normal(wx, wz, minf(step_x, step_z))
+			verts[vi] = Vector3(lx, heights[hi], lz)
+			var dx := (heights[hi + 1] - heights[hi - 1]) * inv_2dx
+			var dz := (heights[hi + gw] - heights[hi - gw]) * inv_2dz
+			normals[vi] = Vector3(-dx, 1.0, -dz).normalized()
 			uvs[vi] = Vector2(u * uv_mult.x, v * uv_mult.y)
 
 	var idx := 0
@@ -716,90 +853,45 @@ static func _build_grid_arrays(
 
 	if has_skirt:
 		var sv := top_vert_count
-		# North border (z = 0, outward -Z)
-		var north_base := sv
-		for xi in w:
-			var top_i := xi
-			verts[sv] = verts[top_i] - Vector3(0.0, skirt, 0.0)
-			normals[sv] = normals[top_i]
-			uvs[sv] = uvs[top_i]
-			sv += 1
-		for xi in cells_x:
-			var ta := xi
-			var tb := xi + 1
-			var ba := north_base + xi
-			var bb := ba + 1
-			indices[idx] = ta
-			indices[idx + 1] = ba
-			indices[idx + 2] = tb
-			indices[idx + 3] = tb
-			indices[idx + 4] = ba
-			indices[idx + 5] = bb
-			idx += 6
-
-		# South border (z = cells_z, outward +Z)
-		var south_base := sv
-		var south_row := cells_z * w
-		for xi in w:
-			var top_i := south_row + xi
-			verts[sv] = verts[top_i] - Vector3(0.0, skirt, 0.0)
-			normals[sv] = normals[top_i]
-			uvs[sv] = uvs[top_i]
-			sv += 1
-		for xi in cells_x:
-			var ta := south_row + xi
-			var tb := ta + 1
-			var ba := south_base + xi
-			var bb := ba + 1
-			indices[idx] = ta
-			indices[idx + 1] = tb
-			indices[idx + 2] = ba
-			indices[idx + 3] = tb
-			indices[idx + 4] = bb
-			indices[idx + 5] = ba
-			idx += 6
-
-		# West border (x = 0, outward -X)
-		var west_base := sv
-		for zi in h:
-			var top_i := zi * w
-			verts[sv] = verts[top_i] - Vector3(0.0, skirt, 0.0)
-			normals[sv] = normals[top_i]
-			uvs[sv] = uvs[top_i]
-			sv += 1
-		for zi in cells_z:
-			var ta := zi * w
-			var tb := (zi + 1) * w
-			var ba := west_base + zi
-			var bb := ba + 1
-			indices[idx] = ta
-			indices[idx + 1] = tb
-			indices[idx + 2] = ba
-			indices[idx + 3] = tb
-			indices[idx + 4] = bb
-			indices[idx + 5] = ba
-			idx += 6
-
-		# East border (x = cells_x, outward +X)
-		var east_base := sv
-		for zi in h:
-			var top_i := zi * w + cells_x
-			verts[sv] = verts[top_i] - Vector3(0.0, skirt, 0.0)
-			normals[sv] = normals[top_i]
-			uvs[sv] = uvs[top_i]
-			sv += 1
-		for zi in cells_z:
-			var ta := zi * w + cells_x
-			var tb := (zi + 1) * w + cells_x
-			var ba := east_base + zi
-			var bb := ba + 1
-			indices[idx] = ta
-			indices[idx + 1] = ba
-			indices[idx + 2] = tb
-			indices[idx + 3] = tb
-			indices[idx + 4] = ba
-			indices[idx + 5] = bb
-			idx += 6
+		var skirt_offset := Vector3(0.0, skirt, 0.0)
+		var edge_specs: Array[Array] = [
+			[0, 1, w, true],                 # North border (z = 0, outward -Z)
+			[cells_z * w, 1, w, false],      # South border (z = cells_z, outward +Z)
+			[0, w, h, false],                # West border (x = 0, outward -X)
+			[cells_x, w, h, true],           # East border (x = cells_x, outward +X)
+		]
+		for spec in edge_specs:
+			var start_top: int = spec[0]
+			var stride: int = spec[1]
+			var vcount: int = spec[2]
+			var flip_winding: bool = spec[3]
+			var base := sv
+			for i in vcount:
+				var top_i := start_top + i * stride
+				verts[sv] = verts[top_i] - skirt_offset
+				normals[sv] = normals[top_i]
+				uvs[sv] = uvs[top_i]
+				sv += 1
+			for i in vcount - 1:
+				var ta := start_top + i * stride
+				var tb := ta + stride
+				var ba := base + i
+				var bb := ba + 1
+				if flip_winding:
+					indices[idx] = ta
+					indices[idx + 1] = ba
+					indices[idx + 2] = tb
+					indices[idx + 3] = tb
+					indices[idx + 4] = ba
+					indices[idx + 5] = bb
+				else:
+					indices[idx] = ta
+					indices[idx + 1] = tb
+					indices[idx + 2] = ba
+					indices[idx + 3] = tb
+					indices[idx + 4] = bb
+					indices[idx + 5] = ba
+				idx += 6
 
 	return {
 		"verts": verts,

@@ -139,7 +139,8 @@ func has_contradiction(map_ref) -> bool:
 func propagate(
 	seed_positions: Array[Vector3i],
 	map_ref,
-	changed_out: Array[Vector3i]
+	changed_out: Array[Vector3i],
+	track_changes: bool = true
 ) -> bool:
 	var queue: Array[Vector3i] = []
 	var in_queue := {}
@@ -180,7 +181,8 @@ func propagate(
 				if res == -1:
 					return false
 				if res == 1:
-					changed_out.append(npos)
+					if track_changes:
+						changed_out.append(npos)
 					if not in_queue.has(npos):
 						queue.append(npos)
 						in_queue[npos] = true
@@ -203,7 +205,8 @@ func propagate(
 				if res == -1:
 					return false
 				if res == 1:
-					changed_out.append(npos)
+					if track_changes:
+						changed_out.append(npos)
 					if not in_queue.has(npos):
 						queue.append(npos)
 						in_queue[npos] = true

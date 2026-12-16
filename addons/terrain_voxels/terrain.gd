@@ -25,6 +25,7 @@ signal chunk_mesh_completed(key: Vector3i, has_geometry: bool)
 ## [param has_geometry] is false if the result has no collision body.
 signal chunk_collision_completed(key: Vector3i, has_geometry: bool)
 
+@export_group("Configuration")
 ## Enables or disables streaming/generation for this terrain node.
 @export var enabled: bool = true
 ## Applied when the terrain enters the scene and when regenerate() is called.
@@ -32,12 +33,19 @@ signal chunk_collision_completed(key: Vector3i, has_geometry: bool)
 ## Nodes that chunks stream around. When empty, the active Camera3D is used.
 ## Use add_viewer()/remove_viewer() for players that join at runtime.
 @export var viewers: Array[Node3D] = []
+
+@export_group("Rendering & Collision")
 ## Build visible meshes. Needs the Forward+ or Mobile renderer for the GPU path;
 ## falls back to slower CPU meshing otherwise.
 @export var render_meshes: bool = true
+## Generate ConcavePolygonShape3D collision bodies around nearby viewers.
 @export var generate_collision: bool = true
+## Physics layers assigned to generated StaticBody3D chunk colliders.
 @export_flags_3d_physics var collision_layer: int = 1
+## Physics layers scanned by generated StaticBody3D chunk colliders.
 @export_flags_3d_physics var collision_mask: int = 1
+
+@export_group("Performance & GPU")
 ## Max density/collision jobs running on the WorkerThreadPool at once. 0 = cores - 1.
 @export var max_jobs: int = 0
 ## Maximum chunks submitted together to the GPU. The buffer budget may reduce this.
@@ -162,7 +170,7 @@ func _process(_delta: float) -> void:
 
 ## Starts streaming around `node`, e.g. a player that just joined.
 func add_viewer(node: Node3D) -> void:
-	if node not in viewers:
+	if node != null and node not in viewers:
 		viewers.append(node)
 
 func remove_viewer(node: Node3D) -> void:
@@ -275,27 +283,39 @@ func meshing_backend() -> String:
 
 func world_to_chunk(position: Vector3) -> Vector3i:
 	var s := _generation_settings if _generation_settings != null else settings
-	return Vector3i((position / s.chunk_world_size()).floor())
+	if s == null:
+		return Vector3i.ZERO
+	var cws := s.chunk_world_size()
+	if cws <= 0.0:
+		return Vector3i.ZERO
+	return Vector3i((position / cws).floor())
 
 func chunk_origin(key: Vector3i) -> Vector3:
 	var s := _generation_settings if _generation_settings != null else settings
+	if s == null:
+		return Vector3.ZERO
 	return Vector3(key) * s.chunk_world_size()
 
 # --- Streaming ---------------------------------------------------------------
 
 func _viewer_cells() -> Array[Vector3i]:
 	var cells: Array[Vector3i] = []
-	var nodes: Array = viewers.filter(func(v): return is_instance_valid(v) and v.is_inside_tree())
-	if nodes.is_empty():
-		var camera := get_viewport().get_camera_3d()
-		if camera:
-			nodes = [camera]
 	var spherical := _is_spherical()
-	for node in nodes:
-		var cell := world_to_chunk(to_local(node.global_position))
-		if not spherical:
-			cell.y = 0
-		if cell not in cells:
+	var found_valid := false
+	for v in viewers:
+		if is_instance_valid(v) and v.is_inside_tree():
+			found_valid = true
+			var cell := world_to_chunk(to_local(v.global_position))
+			if not spherical:
+				cell.y = 0
+			if cell not in cells:
+				cells.append(cell)
+	if not found_valid:
+		var camera := get_viewport().get_camera_3d()
+		if camera != null:
+			var cell := world_to_chunk(to_local(camera.global_position))
+			if not spherical:
+				cell.y = 0
 			cells.append(cell)
 	cells.sort()
 	return cells
@@ -448,7 +468,7 @@ func _discard_queued_work() -> void:
 ## Stopped mode, once per frame: lets in-flight work finish without applying any of it.
 func _discard_in_flight() -> void:
 	if _gpu:
-		_gpu.collect()  # frees the mesher once its batch is done; the meshes are dropped
+		_gpu.collect()  # drains the in-flight batch and resets _busy; freed in _exit_tree()
 	_discard_queued_work()
 	# Prune first: a task appends its result before it completes, so the drain below
 	# also drops the results of every task pruned here.

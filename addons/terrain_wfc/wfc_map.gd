@@ -192,7 +192,7 @@ func solve_all() -> bool:
 		return false
 
 	while not finished:
-		step_collapse()
+		_step_collapse_internal(false)
 
 	failed_cells = count_contradictions()
 	return failed_cells == 0
@@ -201,6 +201,10 @@ func solve_all() -> bool:
 ## Performs one collapse + propagation step (or chunk transition).
 ## Returns an Array[Vector3i] of cell positions whose state changed during this step.
 func step_collapse() -> Array[Vector3i]:
+	return _step_collapse_internal(true)
+
+
+func _step_collapse_internal(track_changes: bool) -> Array[Vector3i]:
 	var changed: Array[Vector3i] = []
 	if finished or proto_count == 0:
 		finished = true
@@ -212,9 +216,9 @@ func step_collapse() -> Array[Vector3i]:
 
 	var chunk = chunks[current_chunk_index]
 	if not _chunk_prepared:
-		var prep_ok := _prepare_current_chunk(changed)
+		var prep_ok := _prepare_current_chunk(changed, track_changes)
 		if not prep_ok:
-			_handle_contradiction(changed)
+			_handle_contradiction(changed, track_changes)
 			return changed
 		_chunk_prepared = true
 		return changed
@@ -223,7 +227,7 @@ func step_collapse() -> Array[Vector3i]:
 	if target.x == -1:
 		# Chunk complete; verify no contradictions exist in chunk before advancing.
 		if chunk.has_contradiction(self):
-			_handle_contradiction(changed)
+			_handle_contradiction(changed, track_changes)
 			return changed
 		current_chunk_index += 1
 		_chunk_prepared = false
@@ -236,21 +240,21 @@ func step_collapse() -> Array[Vector3i]:
 	var cell = get_cell(target)
 	var chosen: int = cell.collapse_weighted(proto_weights, _rng)
 	if chosen < 0:
-		_handle_contradiction(changed)
+		_handle_contradiction(changed, track_changes)
 		return changed
 
-	changed.append(target)
+	if track_changes:
+		changed.append(target)
 	var seeds: Array[Vector3i] = [target]
-	var prop_ok: bool = chunk.propagate(seeds, self, changed)
+	var prop_ok: bool = chunk.propagate(seeds, self, changed, track_changes)
 	if not prop_ok:
-		_handle_contradiction(changed)
+		_handle_contradiction(changed, track_changes)
 	return changed
 
 
-func _prepare_current_chunk(changed_out: Array[Vector3i]) -> bool:
+func _prepare_current_chunk(changed_out: Array[Vector3i], track_changes: bool) -> bool:
 	var chunk = chunks[current_chunk_index]
-	_save_chunk_snapshot(chunk)
-
+	var ok := false
 	if current_chunk_index > 0:
 		var overlapping_set := {}
 		var neighbor_set := {}
@@ -263,7 +267,8 @@ func _prepare_current_chunk(changed_out: Array[Vector3i]) -> bool:
 
 		for p in overlapping_set.keys():
 			reset_cell(p)
-			changed_out.append(p)
+			if track_changes:
+				changed_out.append(p)
 
 		# Initial AC-3 pass across chunk cells and collapsed neighbor borders.
 		var seeds: Array[Vector3i] = []
@@ -271,10 +276,16 @@ func _prepare_current_chunk(changed_out: Array[Vector3i]) -> bool:
 			seeds.append(np)
 		for cp in chunk.get_all_cells():
 			seeds.append(cp)
-		return chunk.propagate(seeds, self, changed_out)
+		ok = chunk.propagate(seeds, self, changed_out, track_changes)
+	else:
+		var all_cells: Array[Vector3i] = chunk.get_all_cells()
+		ok = chunk.propagate(all_cells, self, changed_out, track_changes)
 
-	var all_cells: Array[Vector3i] = chunk.get_all_cells()
-	return chunk.propagate(all_cells, self, changed_out)
+	if ok:
+		_save_chunk_snapshot(chunk)
+	else:
+		_chunk_snapshot.clear()
+	return ok
 
 
 func _save_chunk_snapshot(chunk) -> void:
@@ -292,26 +303,28 @@ func _restore_chunk_snapshot() -> void:
 			cell.set_mask(_chunk_snapshot[pos])
 
 
-func _handle_contradiction(changed_out: Array[Vector3i]) -> void:
+func _handle_contradiction(changed_out: Array[Vector3i], track_changes: bool) -> void:
 	total_retries += 1
 	_chunk_retries += 1
 	if _chunk_retries <= max_retries and not _chunk_snapshot.is_empty():
 		_restore_chunk_snapshot()
 		var retry_seed := _derive_seed(base_seed, current_chunk_index, _chunk_retries + _map_retries * 97)
 		_rng.seed = retry_seed
-		_chunk_prepared = false
-		for pos in _chunk_snapshot.keys():
-			changed_out.append(pos)
+		_chunk_prepared = true
+		if track_changes:
+			for pos in _chunk_snapshot.keys():
+				changed_out.append(pos)
 		return
 
 	_map_retries += 1
 	if _map_retries <= _max_map_retries:
 		var fallback_seed := _derive_seed(base_seed, -1, _map_retries * 7919)
 		_reset_map(fallback_seed)
-		for x in size.x:
-			for y in size.y:
-				for z in size.z:
-					changed_out.append(Vector3i(x, y, z))
+		if track_changes:
+			for x in size.x:
+				for y in size.y:
+					for z in size.z:
+						changed_out.append(Vector3i(x, y, z))
 		return
 
 	# Exhausted retries; mark finished with failed_cells recorded.

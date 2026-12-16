@@ -7,8 +7,11 @@ extends Resource
 const WfcPrototypeScript := preload("wfc_prototype.gd")
 const WfcAdjacencyBuilderScript := preload("wfc_adjacency_builder.gd")
 
+## World-space dimensions of one WFC grid cell (width X, height Y, depth Z).
 @export var cell_size: Vector3 = Vector3(2.0, 2.0, 2.0)
+## Authored WfcModule resources compiled into `prototypes` via `rebuild_from_modules()`.
 @export var modules: Array[WfcModule] = []
+## Compiled oriented WfcPrototype entries consumed by WfcTerrain at runtime.
 @export var prototypes: Array[WfcPrototype] = []
 
 @export_group("Boundary Capping")
@@ -115,8 +118,8 @@ func load_from_json(json_text: String) -> Error:
 		proto.pos_y = str(entry.get("posZ", ""))
 		proto.neg_y = str(entry.get("negZ", ""))
 
-		proto.constrain_to = _normalize_json_constraint(str(entry.get("constrain_to", "")))
-		proto.constrain_from = _normalize_json_constraint(str(entry.get("constrain_from", "")))
+		proto.constrain_to = WfcAdjacencyBuilderScript.normalize_constraint(str(entry.get("constrain_to", "")))
+		proto.constrain_from = WfcAdjacencyBuilderScript.normalize_constraint(str(entry.get("constrain_from", "")))
 
 		proto.ensure_neighbor_slots()
 		var vn: Variant = entry.get("valid_neighbours", [])
@@ -138,10 +141,3 @@ func load_from_json(json_text: String) -> Error:
 	ensure_indexed()
 	emit_changed()
 	return OK
-
-
-static func _normalize_json_constraint(c: String) -> String:
-	var lowered := c.strip_edges().to_lower()
-	if lowered == "bot" or lowered == "ground":
-		return "bottom"
-	return lowered

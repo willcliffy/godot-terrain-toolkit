@@ -50,6 +50,8 @@ func intersect_mask(allowed: PackedInt32Array) -> int:
 func collapse_weighted(weights: PackedFloat32Array, rng: RandomNumberGenerator) -> int:
 	if entropy <= 0:
 		return -1
+	if entropy == 1 and collapsed_index >= 0:
+		return collapsed_index
 
 	var total_weight := 0.0
 	var last_idx := -1

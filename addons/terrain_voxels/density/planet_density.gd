@@ -75,7 +75,7 @@ func fill(origin: Vector3, spacing: float, dims: Vector3i, iso_level: float) -> 
 		if not _aabb_may_contain(region, iso_level):
 			return PackedFloat32Array()
 
-	var use_surface := surface_noise != null
+	var use_surface := surface_noise != null and surface_amplitude != 0.0
 	var use_detail := _detail_enabled()
 	var out := PackedFloat32Array()
 	out.resize(dims.x * dims.y * dims.z)

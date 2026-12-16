@@ -218,12 +218,13 @@ func update_lod(player_offset: Variant, host: Object = null) -> void:
 		_reps[_current].update(player_local)
 
 	# Releasing representations start polling the frame after exit().
-	for rep in _releasing.duplicate():
-		if rep == just_exited:
-			continue
-		rep.update(player_local)
-		if rep.is_released():
-			_releasing.erase(rep)
+	if not _releasing.is_empty():
+		for rep in _releasing.duplicate():
+			if rep == just_exited:
+				continue
+			rep.update(player_local)
+			if rep.is_released():
+				_releasing.erase(rep)
 
 	_hide_center = player_local
 	_push_hide_now()

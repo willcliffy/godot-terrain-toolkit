@@ -44,14 +44,6 @@ void vertex() {
 	float disp = h * height_scale + height_offset;
 	VERTEX.y += disp;
 
-	vec2 eps_uv = 1.0 / vec2(max(textureSize(heightmap, 0), ivec2(1)));
-	vec2 eps_world = eps_uv / max(world_uv_scale, 1e-6);
-	float hL = textureLod(heightmap, hm_uv - vec2(eps_uv.x, 0.0), 0.0).r * height_scale;
-	float hR = textureLod(heightmap, hm_uv + vec2(eps_uv.x, 0.0), 0.0).r * height_scale;
-	float hU = textureLod(heightmap, hm_uv - vec2(0.0, eps_uv.y), 0.0).r * height_scale;
-	float hD = textureLod(heightmap, hm_uv + vec2(0.0, eps_uv.y), 0.0).r * height_scale;
-	NORMAL = normalize(vec3((hL - hR) / (2.0 * eps_world.x), 1.0, (hU - hD) / (2.0 * eps_world.y)));
-
 	v_world_xz = world_xz;
 	v_height = disp;
 	v_ring_index = UV2.x;

@@ -3,6 +3,7 @@ class_name NoiseHeightmapSource
 extends "heightmap_source.gd"
 ## Procedural heightmap source driven by a 2D Noise resource (FastNoiseLite).
 
+## 2D Noise resource evaluated at `(x, z)` in terrain-local space.
 @export var noise: Noise = _create_default_noise()
 ## Base elevation added to all sampled heights.
 @export var base_height: float = 0.0

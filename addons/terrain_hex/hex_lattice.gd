@@ -17,7 +17,15 @@ extends Node3D
 ## noise, no child nodes.
 
 ## Center-to-corner hex size, world units.
-@export var hex_size := 2.0
+@export var hex_size := 2.0:
+	set(value):
+		value = maxf(value, 0.05)
+		if is_equal_approx(value, hex_size):
+			return
+		hex_size = value
+		_corner_offsets_cache.clear()
+		if is_inside_tree():
+			_rebuild()
 
 ## GBT sublattice level: a chunk is the ~7^chunk_level cells nearest a coarse
 ## lattice point (1 -> 7-cell, 2 -> 49-cell, 3 -> 343-cell, ...). Higher = fewer,

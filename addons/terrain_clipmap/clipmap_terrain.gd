@@ -10,6 +10,9 @@ signal collision_updated(center: Vector2)
 const MeshBuilder := preload("clipmap_mesh_builder.gd")
 const DEFAULT_SHADER := preload("clipmap.gdshader")
 
+@export_group("Configuration")
+## ClipmapSettings resource controlling grid resolution, rings, heightmap, and rolling collision.
+## When null, internal default settings with a procedural NoiseTexture2D fallback are used.
 @export var settings: ClipmapSettings:
 	set(value):
 		if settings == value:
@@ -20,31 +23,41 @@ const DEFAULT_SHADER := preload("clipmap.gdshader")
 		if settings != null and not settings.changed.is_connected(_on_settings_changed):
 			settings.changed.connect(_on_settings_changed)
 		_invalidate_all()
+		update_configuration_warnings()
 
 ## Optional Node3D to center the clipmap and rolling collision around.
 ## When null at runtime, automatically tracks the viewport's active Camera3D.
-@export var viewer: Node3D
+@export var viewer: Node3D:
+	set(value):
+		if viewer == value:
+			return
+		viewer = value
+		update_configuration_warnings()
 
+## Automatically tracks viewer snapping and rolling collision every frame.
+@export var auto_update: bool = true
+
+@export_group("Rendering")
 ## Optional custom ShaderMaterial. When null, an internal ShaderMaterial using clipmap.gdshader is managed.
 @export var material_override: ShaderMaterial:
 	set(value):
 		material_override = value
 		_sync_material()
 
+@export_group("Collision")
+## Physics layers assigned to the rolling HeightMapShape3D collision body.
 @export_flags_3d_physics var collision_layer: int = 1:
 	set(value):
 		collision_layer = value
 		if _collision_body != null:
 			_collision_body.collision_layer = collision_layer
 
+## Physics layers scanned by the rolling HeightMapShape3D collision body.
 @export_flags_3d_physics var collision_mask: int = 1:
 	set(value):
 		collision_mask = value
 		if _collision_body != null:
 			_collision_body.collision_mask = collision_mask
-
-## Automatically tracks viewer snapping and rolling collision every frame.
-@export var auto_update: bool = true
 
 var _mesh_instance: MeshInstance3D
 var _mesh: ArrayMesh
@@ -59,6 +72,8 @@ var _cached_heightmap_tex: Texture2D
 var _cached_heights: PackedFloat32Array = PackedFloat32Array()
 var _cached_width: int = 0
 var _cached_height: int = 0
+var _collision_data: PackedFloat32Array = PackedFloat32Array()
+var _last_collision_params: Array = []
 
 var _built_resolution: int = -1
 var _built_ring_count: int = -1
@@ -67,7 +82,9 @@ var _built_height_margin: float = -1.0
 
 var _has_collision: bool = false
 var _collision_center: Vector2 = Vector2.ZERO
-var _last_snap_xz: Vector2 = Vector2.ZERO
+var _last_snap_xz: Vector2 = Vector2(INF, INF)
+var _last_world_offset: Vector2 = Vector2(INF, INF)
+var _last_synced_mat: ShaderMaterial
 var _mesh_dirty: bool = true
 var _cache_dirty: bool = true
 var _collision_dirty: bool = true
@@ -80,15 +97,22 @@ func _ready() -> void:
 	regenerate()
 
 
+func _get_configuration_warnings() -> PackedStringArray:
+	var warnings := PackedStringArray()
+	if settings == null:
+		warnings.append("Assign a ClipmapSettings resource (or default fallback noise settings will be used).")
+	elif settings.heightmap == null:
+		warnings.append("ClipmapSettings.heightmap is null; an internal procedural fallback noise texture will be used.")
+	if viewer == null:
+		warnings.append("viewer is unset; runtime tracks the active Camera3D while editor updates pause.")
+	return warnings
+
+
 func _process(_delta: float) -> void:
 	if not auto_update:
 		return
 	if Engine.is_editor_hint() and viewer == null:
 		return
-	if _mesh_dirty:
-		_rebuild_mesh()
-	if _cache_dirty:
-		_ensure_heightmap_cache()
 	update_clipmap(_collision_dirty)
 
 
@@ -115,13 +139,17 @@ func update_clipmap(force_collision: bool = false) -> void:
 
 	var target_world := _resolve_viewer_world_position()
 	var snap_xz := snap_position(target_world)
-	_last_snap_xz = snap_xz
-	_mesh_instance.position = Vector3(snap_xz.x, 0.0, snap_xz.y)
+	if snap_xz != _last_snap_xz:
+		_last_snap_xz = snap_xz
+		_mesh_instance.position = Vector3(snap_xz.x, 0.0, snap_xz.y)
 
 	var mat := get_shader_material()
 	if mat != null:
-		var origin_xz := Vector2(global_position.x, global_position.z) if is_inside_tree() else Vector2(position.x, position.z)
-		mat.set_shader_parameter("world_offset", origin_xz + snap_xz)
+		var world_offset := _origin_xz() + snap_xz
+		if mat != _last_synced_mat or world_offset != _last_world_offset:
+			_last_synced_mat = mat
+			_last_world_offset = world_offset
+			mat.set_shader_parameter("world_offset", world_offset)
 
 	var s := _active_settings()
 	if s.collision_enabled:
@@ -152,6 +180,10 @@ func surface_height(x: float, z: float) -> float:
 	var s := _active_settings()
 	if _cache_dirty or _cached_heights.is_empty():
 		_ensure_heightmap_cache()
+	return _sample_cached_height(x, z, s)
+
+
+func _sample_cached_height(x: float, z: float, s: ClipmapSettings) -> float:
 	if _cached_heights.is_empty() or _cached_width <= 0 or _cached_height <= 0:
 		return s.height_offset
 
@@ -266,14 +298,30 @@ func _ensure_nodes() -> void:
 			_collision_body.add_child(_collision_shape)
 
 
+func _required_height_margin(s: ClipmapSettings) -> float:
+	return maxf(absf(s.height_scale) * 2.0 + absf(s.height_offset) + 32.0, 128.0)
+
+
+func _origin_xz() -> Vector2:
+	return Vector2(global_position.x, global_position.z) if is_inside_tree() else Vector2(position.x, position.z)
+
+
 func _rebuild_mesh() -> void:
 	var s := _active_settings()
 	var res := s.effective_grid_resolution()
 	var rings := s.effective_ring_count()
 	var cell := maxf(0.01, s.base_cell_size)
-	var y_margin := maxf(absf(s.height_scale) * 2.0 + absf(s.height_offset) + 32.0, 128.0)
+	var y_margin := _required_height_margin(s)
 
-	if _mesh != null and res == _built_resolution and rings == _built_ring_count and is_equal_approx(cell, _built_cell_size) and y_margin <= _built_height_margin:
+	if _mesh != null and res == _built_resolution and rings == _built_ring_count and is_equal_approx(cell, _built_cell_size):
+		if y_margin > _built_height_margin:
+			var aabb := _mesh.custom_aabb
+			aabb.position.y = -y_margin
+			aabb.size.y = y_margin * 2.0
+			_mesh.custom_aabb = aabb
+			_built_height_margin = y_margin
+			if _mesh_instance != null:
+				_mesh_instance.custom_aabb = aabb
 		_mesh_dirty = false
 		return
 
@@ -301,8 +349,11 @@ func _sync_material() -> void:
 	mat.set_shader_parameter("height_offset", s.height_offset)
 	mat.set_shader_parameter("world_uv_scale", s.world_uv_scale)
 	mat.set_shader_parameter("debug_lod_rings", s.debug_lod_rings)
-	var origin_xz := Vector2(global_position.x, global_position.z) if is_inside_tree() else Vector2(position.x, position.z)
-	mat.set_shader_parameter("world_offset", origin_xz + _last_snap_xz)
+	var snap_xz := Vector2.ZERO if _last_snap_xz.x == INF else _last_snap_xz
+	var world_offset := _origin_xz() + snap_xz
+	mat.set_shader_parameter("world_offset", world_offset)
+	_last_synced_mat = mat
+	_last_world_offset = world_offset
 	if _mesh_instance != null:
 		_mesh_instance.material_override = mat
 
@@ -321,6 +372,7 @@ func _ensure_heightmap_cache() -> void:
 		_cached_heights = PackedFloat32Array()
 		_cached_width = 0
 		_cached_height = 0
+		_cached_heightmap_tex = null
 		return
 
 	var img := tex.get_image()
@@ -336,51 +388,56 @@ func _ensure_heightmap_cache() -> void:
 				img = nt.noise.get_image(w, h, nt.invert, nt.in_3d_space, nt.normalize)
 
 	if img == null or img.is_empty():
+		_cached_heights = PackedFloat32Array()
+		_cached_width = 0
+		_cached_height = 0
+		_cached_heightmap_tex = null
+		if not (tex is NoiseTexture2D):
+			push_warning("ClipmapTerrain: heightmap texture returned an empty or unreadable image.")
 		return
 
-	if img.is_compressed():
+	if img.is_compressed() or img.get_format() != Image.FORMAT_RF:
 		img = img.duplicate()
-		img.decompress()
+		if img.is_compressed():
+			img.decompress()
+		if img.get_format() != Image.FORMAT_RF:
+			img.convert(Image.FORMAT_RF)
 
-	var w := img.get_width()
-	var h := img.get_height()
-	var data := PackedFloat32Array()
-	data.resize(w * h)
-	for py in range(h):
-		var row_base := py * w
-		for px in range(w):
-			data[row_base + px] = img.get_pixel(px, py).r
-
-	_cached_heights = data
-	_cached_width = w
-	_cached_height = h
+	_cached_width = img.get_width()
+	_cached_height = img.get_height()
+	_cached_heights = img.get_data().to_float32_array()
 	_cached_heightmap_tex = tex
 
 
 func _rebuild_collision(world_center: Vector2) -> void:
 	_ensure_nodes()
+	if _cache_dirty or _cached_heights.is_empty():
+		_ensure_heightmap_cache()
 	var s := _active_settings()
 	var radius := maxi(4, s.collision_radius_cells)
 	var cs := maxf(0.1, s.collision_cell_size)
 	var side := radius * 2 + 1
 
-	var data := PackedFloat32Array()
-	data.resize(side * side)
+	var count := side * side
+	if _collision_data.size() != count:
+		_collision_data.resize(count)
 	var half_span := float(side - 1) * 0.5
 	for iz in range(side):
 		var wz := world_center.y + (float(iz) - half_span) * cs
 		var row_base := iz * side
 		for ix in range(side):
 			var wx := world_center.x + (float(ix) - half_span) * cs
-			data[row_base + ix] = surface_height(wx, wz)
+			_collision_data[row_base + ix] = _sample_cached_height(wx, wz, s)
 
 	var shape := _collision_shape.shape as HeightMapShape3D
 	if shape == null:
 		shape = HeightMapShape3D.new()
 		_collision_shape.shape = shape
-	shape.map_width = side
-	shape.map_depth = side
-	shape.map_data = data
+	if shape.map_width != side:
+		shape.map_width = side
+	if shape.map_depth != side:
+		shape.map_depth = side
+	shape.map_data = _collision_data
 
 	_collision_shape.scale = Vector3.ONE if is_equal_approx(cs, 1.0) else Vector3(cs, 1.0, cs)
 	if is_inside_tree():
@@ -422,7 +479,7 @@ func _invalidate_all() -> void:
 
 func _on_settings_changed() -> void:
 	var s := _active_settings()
-	var required_margin := maxf(absf(s.height_scale) * 2.0 + absf(s.height_offset) + 32.0, 128.0)
+	var required_margin := _required_height_margin(s)
 	if (
 		s.effective_grid_resolution() != _built_resolution
 		or s.effective_ring_count() != _built_ring_count
@@ -430,16 +487,25 @@ func _on_settings_changed() -> void:
 		or required_margin > _built_height_margin
 	):
 		_mesh_dirty = true
-	if _active_heightmap() != _cached_heightmap_tex:
+	var tex := _active_heightmap()
+	if tex != _cached_heightmap_tex:
 		_cache_dirty = true
-	_collision_dirty = true
+	var collision_params := [
+		s.height_scale,
+		s.height_offset,
+		s.world_uv_scale,
+		s.collision_enabled,
+		s.collision_radius_cells,
+		s.collision_cell_size,
+		tex,
+	]
+	if collision_params != _last_collision_params:
+		_last_collision_params = collision_params
+		_collision_dirty = true
 	_sync_material()
+	update_configuration_warnings()
 	if Engine.is_editor_hint() and is_inside_tree():
-		if _mesh_dirty:
-			_rebuild_mesh()
-		if _cache_dirty:
-			_ensure_heightmap_cache()
-		update_clipmap(true)
+		update_clipmap(_collision_dirty)
 
 
 func _on_heightmap_changed() -> void:

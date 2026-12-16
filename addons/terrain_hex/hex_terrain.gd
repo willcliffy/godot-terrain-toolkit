@@ -14,13 +14,15 @@ extends "hex_geometry.gd"
 
 const ChunkScript := preload("hex_chunk.gd")
 
-# --- Streaming params (world units) ---
-# The two radii drive SINGLE-LOD mode only (lod_distances empty); banded LOD
-# streaming ignores them — its reach and rings come entirely from lod_distances.
-@export var load_radius := 150.0              ## single-LOD mode only: keep chunks whose center is within this world distance
-@export var unload_radius := 250.0            ## single-LOD mode only: free chunks past this (> load_radius, the hysteresis gap)
-@export var max_chunk_builds_per_frame := 2   ## generation budget per frame
-@export var focus: Node3D                     ## window centers on this; null = origin
+@export_group("Streaming")
+## Single-LOD mode only: keep chunks whose center is within this world distance.
+@export var load_radius := 150.0
+## Single-LOD mode only: free chunks past this (> load_radius, the hysteresis gap).
+@export var unload_radius := 250.0
+## Generation budget per frame in runtime streaming.
+@export var max_chunk_builds_per_frame := 2
+## Window centers on this Node3D; null = world origin.
+@export var focus: Node3D
 
 ## LRU retention budget (in megabytes) for chunks that have left the wanted set.
 ## Instead of being freed, an unloaded chunk is PARKED — its baked mesh + collision
@@ -28,7 +30,10 @@ const ChunkScript := preload("hex_chunk.gd")
 ## (no recache, no rebake, no new trimesh) rather than regenerating it and flashing
 ## a gap. Least-recently-used parked chunks are truly freed once this is exceeded.
 ## 0 disables retention: chunks are freed the instant they unload (original behavior).
-@export var cache_budget_mb := 64
+@export var cache_budget_mb := 64:
+	set(value):
+		cache_budget_mb = maxi(value, 0)
+		_enforce_cache_budget()
 
 ## Inspector "button": tick this to rebuild the terrain in the editor. It snaps
 ## back to false immediately, behaving like a one-shot action.
@@ -178,10 +183,18 @@ func _drive_focus(delta: float) -> void:
 
 
 # =====================================================================
-# Streaming loop (HEX_TERRAIN_PLAN.md §3) — keep chunks whose center is within
+# Streaming loop (HEX_TERRAIN_PLAN.md §1.4) — keep chunks whose center is within
 # load_radius resident, free those past unload_radius (hysteresis), with a
 # per-frame build budget. Distances are world-space (not chunk counts).
 # =====================================================================
+
+func _get_configuration_warnings() -> PackedStringArray:
+	var warnings := PackedStringArray()
+	if lod_distances.is_empty() and unload_radius <= load_radius:
+		warnings.append("Single-LOD mode: unload_radius should be > load_radius for streaming hysteresis.")
+	if focus == null:
+		warnings.append("focus is unset; streaming centers at world origin.")
+	return warnings
 
 ## The focus point on the XZ plane, as (x, z) (origin when focus is unset).
 func _focus_world() -> Vector2:
@@ -267,8 +280,9 @@ func _build_missing(wanted: Dictionary) -> int:
 	var budget := max_chunk_builds_per_frame
 	if budget <= 0:
 		return candidates.size()
-	candidates.sort_custom(func(a: Vector3i, b: Vector3i) -> bool:
-		return wanted[a] < wanted[b])
+	if candidates.size() > 1 and budget < candidates.size():
+		candidates.sort_custom(func(a: Vector3i, b: Vector3i) -> bool:
+			return wanted[a] < wanted[b])
 	var built := 0
 	for key in candidates:
 		if built >= budget:
@@ -375,7 +389,8 @@ func build_chunk(cc: Vector2i, lod: int = 0) -> void:
 	var chunk := ChunkScript.new()
 	_chunks[Vector3i(cc.x, cc.y, lod)] = chunk
 	add_child.call_deferred(chunk)
-	chunk.set_owner.bind(get_tree().get_edited_scene_root()).call_deferred()
+	if Engine.is_editor_hint() and is_inside_tree():
+		chunk.set_owner.bind(get_tree().get_edited_scene_root()).call_deferred()
 	chunk.setup(self, cc, lod)
 
 
@@ -463,7 +478,11 @@ func _revive(key: Vector3i) -> bool:
 func _enforce_cache_budget() -> void:
 	var budget := cache_budget_mb * 1024 * 1024
 	while _cache_bytes > budget and not _cache.is_empty():
-		_evict_parked(_cache.keys()[0])   # the head is the least recently used
+		var oldest_key: Variant
+		for k in _cache:
+			oldest_key = k
+			break
+		_evict_parked(oldest_key)   # the head is the least recently used
 
 
 ## Free the parked chunk at `key` and drop its cache record.
@@ -583,7 +602,7 @@ func _apply_zone_edits() -> void:
 		return
 	if not terrain_regions.is_empty():
 		_invalidate_heights()
-	for key in _chunks.keys():
+	for key in _chunks:
 		var chunk = _chunks[key]
 		if chunk == null:
 			continue

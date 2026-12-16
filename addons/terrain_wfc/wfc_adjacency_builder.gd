@@ -64,8 +64,8 @@ static func build_from_modules(modules: Array) -> Array[WfcPrototype]:
 			proto.mesh_rotation = rot
 			proto.weight = maxf(mod.weight, 0.0001)
 			proto.is_empty = mod.is_empty
-			proto.constrain_to = _normalize_constraint(mod.constrain_to)
-			proto.constrain_from = _normalize_constraint(mod.constrain_from)
+			proto.constrain_to = normalize_constraint(mod.constrain_to)
+			proto.constrain_from = normalize_constraint(mod.constrain_from)
 
 			# Positive Y rotation (+90 deg * rot) maps horizontal directions:
 			#   +X(0) -> -Z(1) -> -X(2) -> +Z(3) -> +X(0).
@@ -183,7 +183,8 @@ static func infer_face_signatures_from_meshes(
 			mod.set_face_tag(d, tag_y)
 
 
-static func _normalize_constraint(c: String) -> String:
+## Normalizes boundary constraint strings (`"bot"` / `"ground"` -> `"bottom"`).
+static func normalize_constraint(c: String) -> String:
 	var lowered := c.strip_edges().to_lower()
 	if lowered == "bot" or lowered == "ground":
 		return "bottom"
@@ -389,10 +390,6 @@ static func _build_face_signature_raw(
 			if on2 and on0 and q2 != q0:
 				wall_edge_set[_edge_key(q2, q0)] = true
 
-	var cap_edges_raw: Array = []
-	for ek in cap_edge_counts.keys():
-		if int(cap_edge_counts[ek]) % 2 == 1:
-			cap_edges_raw.append(cap_edge_counts[ek])
 	var cap_boundary := _canonical_boundary_edges(cap_edge_counts)
 
 	var wall_edges: Array[String] = []

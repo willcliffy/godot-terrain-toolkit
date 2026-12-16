@@ -68,6 +68,8 @@ void main() {
 
 	int start = offsets[cube];
 	int count = lengths[cube];
+	vec3 grad_cache[8];
+	uint grad_ready = 0u;
 	for (int i = 0; i < count; i += 3) {
 		uint tri = atomicAdd(counter.count, 1u);
 		if (tri >= p.max_triangles) {
@@ -80,7 +82,17 @@ void main() {
 			float t = (p.iso - v[a]) / (v[b] - v[a]);
 
 			vec3 pos = mix(vec3(id + corner_offsets[a]), vec3(id + corner_offsets[b]), t) * p.voxel_size;
-			vec3 grad = mix(gradient(g[a]), gradient(g[b]), t);
+			uint bit_a = 1u << uint(a);
+			if ((grad_ready & bit_a) == 0u) {
+				grad_cache[a] = gradient(g[a]);
+				grad_ready |= bit_a;
+			}
+			uint bit_b = 1u << uint(b);
+			if ((grad_ready & bit_b) == 0u) {
+				grad_cache[b] = gradient(g[b]);
+				grad_ready |= bit_b;
+			}
+			vec3 grad = mix(grad_cache[a], grad_cache[b], t);
 			vec3 nrm = length(grad) > 1e-8 ? -normalize(grad) : vec3(0.0, 1.0, 0.0);
 
 			uint o = (tri * 3u + uint(j)) * 3u;

@@ -12,30 +12,55 @@ signal chunk_completed(chunk_index: int)
 signal cells_changed(changes: Array)
 signal generation_completed(success: bool)
 
-@export var tileset: WfcTileset = null
+## Compiled WfcTileset (modules/prototypes + 6-face adjacency) used for WFC generation.
+@export var tileset: WfcTileset = null:
+	set(value):
+		tileset = value
+		update_configuration_warnings()
 
 @export_group("Map & Chunks")
-@export var map_size: Vector3i = Vector3i(12, 5, 12)
-@export var chunk_size: Vector3i = Vector3i(6, 5, 6)
+## Total grid dimensions (width X, height Y, depth Z) in cells.
+@export var map_size: Vector3i = Vector3i(12, 5, 12):
+	set(value):
+		map_size = value
+		update_configuration_warnings()
+## Solver chunk size per pass (larger chunks reduce seam risk; smaller chunks reduce retry scope).
+@export var chunk_size: Vector3i = Vector3i(6, 5, 6):
+	set(value):
+		chunk_size = value
+		update_configuration_warnings()
+## Cell overlap margin shared with previously collapsed chunks for seam continuity.
 @export_range(0, 8, 1) var chunk_overlap: int = 2
+## Deterministic RNG seed driving collapse choices and retry seeds.
 @export var seed: int = 1042
+## Maximum per-chunk backtrack retries before escalating to a full-map seed retry.
 @export_range(0, 64, 1) var max_retries: int = 16
 
 @export_group("Execution & Rendering")
+## Automatically runs `generate()` during `_ready()`.
 @export var auto_generate: bool = true
+## Reveals collapse progress incrementally in `_process()` using `steps_per_frame`.
 @export var live_mode: bool = false
+## Number of collapse/propagation steps executed per frame when `live_mode` is enabled.
 @export_range(1, 200, 1) var steps_per_frame: int = 14
+## Runs synchronous solving on a WorkerThreadPool task when not in headless or live mode.
 @export var use_worker_thread: bool = false
+## Builds per-chunk ConcavePolygonShape3D StaticBody3D colliders after solving.
 @export var generate_collision: bool = true
+## Displays translucent entropy indicator boxes over constrained uncollapsed cells in `live_mode`.
 @export var show_uncollapsed_preview: bool = true
 
 @export_group("Editor")
+## Click in the Inspector to run synchronous generation inside the Godot editor.
 @export var regenerate_in_editor: bool = false:
 	set(value):
 		if value:
 			regenerate_in_editor = false
-			if Engine.is_editor_hint() and tileset != null:
-				generate(true)
+			if Engine.is_editor_hint():
+				if tileset == null:
+					push_warning("WfcTerrain: assign a WfcTileset before regenerating in editor.")
+				else:
+					generate(true)
 
 var _map = null
 var _visual_root: Node3D = null
@@ -54,6 +79,19 @@ func _ready() -> void:
 		return
 	if auto_generate and tileset != null:
 		generate()
+
+
+func _get_configuration_warnings() -> PackedStringArray:
+	var warnings := PackedStringArray()
+	if tileset == null:
+		warnings.append("Assign a WfcTileset resource.")
+	elif tileset.prototypes.is_empty() and tileset.modules.is_empty():
+		warnings.append("Assigned WfcTileset has no modules or compiled prototypes.")
+	if map_size.x <= 0 or map_size.y <= 0 or map_size.z <= 0:
+		warnings.append("map_size components must all be > 0.")
+	if chunk_size.x <= 0 or chunk_size.y <= 0 or chunk_size.z <= 0:
+		warnings.append("chunk_size components must all be > 0.")
+	return warnings
 
 
 func _exit_tree() -> void:
@@ -109,6 +147,8 @@ func _process(_delta: float) -> void:
 		_clear_live_preview_multimesh()
 		_last_elapsed_ms = float(Time.get_ticks_msec() - _gen_start_msec)
 		_map.failed_cells = _map.count_contradictions()
+		if _map.failed_cells > 0:
+			push_warning("WfcTerrain: finished with %d uncollapsed/contradicted cell(s)." % _map.failed_cells)
 		if generate_collision:
 			_build_collision_bodies()
 		generation_completed.emit(_map.failed_cells == 0)
@@ -195,21 +235,32 @@ func get_stats() -> Dictionary:
 func validate_adjacency() -> int:
 	if _map == null or tileset == null:
 		return -1
+	var bits_per_word: int = WfcMapScript.CellScript.BITS_PER_WORD
+	var nmasks: Array = _map.neighbor_masks
 	var violations := 0
 	for x in _map.size.x:
 		for y in _map.size.y:
 			for z in _map.size.z:
 				var pos := Vector3i(x, y, z)
-				var pa := get_cell_prototype(pos)
-				if pa == null:
+				var cell_a = _map.get_cell(pos)
+				if cell_a == null or cell_a.entropy != 1 or cell_a.collapsed_index < 0:
 					violations += 1
 					continue
+				var idx_a: int = cell_a.collapsed_index
+				var proto_masks: Array = nmasks[idx_a]
 				for d in 6:
 					var npos: Vector3i = pos + WfcAdjacencyBuilderScript.DIR_VECTORS[d]
 					if not _map.in_bounds(npos):
 						continue
-					var pb := get_cell_prototype(npos)
-					if pb == null or not (pb.id in pa.valid_neighbors[d]):
+					var cell_b = _map.get_cell(npos)
+					if cell_b == null or cell_b.entropy != 1 or cell_b.collapsed_index < 0:
+						violations += 1
+						continue
+					var idx_b: int = cell_b.collapsed_index
+					var mask: PackedInt32Array = proto_masks[d]
+					var w_idx := idx_b / bits_per_word
+					var bit := idx_b % bits_per_word
+					if w_idx >= mask.size() or (mask[w_idx] & (1 << bit)) == 0:
 						violations += 1
 	return violations
 
@@ -230,6 +281,8 @@ func _finalize_solved_map(ok: bool) -> void:
 	if _map == null:
 		generation_completed.emit(false)
 		return
+	if not ok and _map.failed_cells > 0:
+		push_warning("WfcTerrain: finished with %d uncollapsed/contradicted cell(s)." % _map.failed_cells)
 
 	_build_batched_visuals()
 	if generate_collision:
@@ -309,24 +362,29 @@ func _build_collision_bodies() -> void:
 		return
 	_ensure_visual_root()
 
+	var visited := {}
+	var mesh_faces_cache := {}
 	for c_idx in _map.chunks.size():
 		var chunk = _map.chunks[c_idx]
 		var faces := PackedVector3Array()
 		var c_start: Vector3i = chunk.position
 		var c_end: Vector3i = chunk.position + chunk.size
-		# Deduplicate overlapping cells across chunks by owning each cell in its first chunk,
-		# or simplest: build per chunk-unique range; since chunk index increases, skip cells covered by earlier chunks?
-		# Actually, skipping cells covered by an earlier chunk avoids double collision faces cleanly.
 		for x in range(c_start.x, c_end.x):
 			for y in range(c_start.y, c_end.y):
 				for z in range(c_start.z, c_end.z):
 					var pos := Vector3i(x, y, z)
-					if _owned_by_earlier_chunk(pos, c_idx):
+					if visited.has(pos):
 						continue
+					visited[pos] = true
 					var proto := get_cell_prototype(pos)
 					if proto == null or proto.is_empty or proto.mesh == null:
 						continue
-					var mesh_faces := proto.mesh.get_faces()
+					var mesh_faces: PackedVector3Array
+					if mesh_faces_cache.has(proto.mesh):
+						mesh_faces = mesh_faces_cache[proto.mesh]
+					else:
+						mesh_faces = proto.mesh.get_faces()
+						mesh_faces_cache[proto.mesh] = mesh_faces
 					if mesh_faces.is_empty():
 						continue
 					var xform := _cell_transform(pos, proto.mesh_rotation)
@@ -344,13 +402,6 @@ func _build_collision_bodies() -> void:
 		body.name = "ChunkCollision_%d" % c_idx
 		body.add_child(col)
 		_visual_root.add_child(body)
-
-
-func _owned_by_earlier_chunk(pos: Vector3i, chunk_idx: int) -> bool:
-	for i in chunk_idx:
-		if _map.chunks[i].contains(pos):
-			return true
-	return false
 
 
 func _update_live_cell_visual(pos: Vector3i, cell) -> void:

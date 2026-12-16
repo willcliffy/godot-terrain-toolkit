@@ -19,14 +19,14 @@ enum WrapMode {
 @export var texture: Texture2D = null:
 	set(value):
 		texture = value
-		_cached_image = null
+		_clear_cached_image()
 		emit_changed()
 
 ## Direct Image heightmap (useful for procedural/headless generation without textures).
 @export var image: Image = null:
 	set(value):
 		image = value
-		_cached_image = null
+		_clear_cached_image()
 		emit_changed()
 
 ## Horizontal footprint (width X, depth Z) of one heightmap tile centered at `(0, 0)`.
@@ -39,16 +39,25 @@ enum WrapMode {
 @export var wrap_mode: WrapMode = WrapMode.CLAMP
 
 var _cached_image: Image = null
+var _cached_heights: PackedFloat32Array = PackedFloat32Array()
+var _cached_width: int = 0
+var _cached_height: int = 0
+
+
+func _clear_cached_image() -> void:
+	_cached_image = null
+	_cached_heights = PackedFloat32Array()
+	_cached_width = 0
+	_cached_height = 0
 
 
 func sample_height(x: float, z: float) -> float:
-	var img := _ensure_cached_image()
-	if img == null or terrain_size.x <= 0.0 or terrain_size.y <= 0.0:
+	if _ensure_cached_image() == null or terrain_size.x <= 0.0 or terrain_size.y <= 0.0:
 		return base_height
 
-	var iw := img.get_width()
-	var ih := img.get_height()
-	if iw <= 0 or ih <= 0:
+	var iw := _cached_width
+	var ih := _cached_height
+	if iw <= 0 or ih <= 0 or _cached_heights.is_empty():
 		return base_height
 
 	var u := (x / terrain_size.x) + 0.5
@@ -86,10 +95,10 @@ func sample_height(x: float, z: float) -> float:
 		fx = px - float(x0)
 		fz = pz - float(z0)
 
-	var h00 := img.get_pixel(x0, z0).r
-	var h10 := img.get_pixel(x1, z0).r
-	var h01 := img.get_pixel(x0, z1).r
-	var h11 := img.get_pixel(x1, z1).r
+	var h00 := _cached_heights[z0 * iw + x0]
+	var h10 := _cached_heights[z0 * iw + x1]
+	var h01 := _cached_heights[z1 * iw + x0]
+	var h11 := _cached_heights[z1 * iw + x1]
 	var sample := lerpf(lerpf(h00, h10, fx), lerpf(h01, h11, fx), fz)
 	return base_height + sample * max_height
 
@@ -103,9 +112,16 @@ func snapshot() -> HeightmapSource:
 	copy.wrap_mode = wrap_mode
 	if img != null and not img.is_empty():
 		var img_copy := img.duplicate() as Image
-		copy.image = img_copy
-		copy._cached_image = img_copy
+		copy._set_snapshot_cache(img_copy, _cached_heights, _cached_width, _cached_height)
 	return copy
+
+
+func _set_snapshot_cache(img_copy: Image, heights: PackedFloat32Array, w: int, h: int) -> void:
+	image = img_copy
+	_cached_image = img_copy
+	_cached_heights = heights.duplicate()
+	_cached_width = w
+	_cached_height = h
 
 
 func has_finite_bounds() -> bool:
@@ -119,7 +135,7 @@ func get_bounds_rect() -> Rect2:
 
 
 func _ensure_cached_image() -> Image:
-	if _cached_image != null and not _cached_image.is_empty():
+	if _cached_image != null and not _cached_image.is_empty() and not _cached_heights.is_empty():
 		return _cached_image
 
 	var src_img: Image = image
@@ -134,4 +150,7 @@ func _ensure_cached_image() -> Image:
 	if prepared.get_format() != Image.FORMAT_RF:
 		prepared.convert(Image.FORMAT_RF)
 	_cached_image = prepared
+	_cached_width = prepared.get_width()
+	_cached_height = prepared.get_height()
+	_cached_heights = prepared.get_data().to_float32_array()
 	return _cached_image

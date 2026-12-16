@@ -256,14 +256,25 @@ func _refresh_if_dirty() -> void:
 ## so the road grades gently instead of copying every bump. Sampling
 ## _noise_height_at directly (not cell_height) keeps the profile independent
 ## of the road's own flattening — no feedback, no zone-ordering issues.
+func _get_configuration_warnings() -> PackedStringArray:
+	var warnings := PackedStringArray()
+	if _terrain == null:
+		warnings.append("Place HexRoadPath3D as a descendant of a HexTerrain node.")
+	if curve == null or curve.point_count < 2:
+		warnings.append("Assign a Curve3D with at least 2 points.")
+	return warnings
+
+
 func _refresh_cache() -> void:
-	_dirty = false
 	_flat_curve = null
 	_bounds = Rect2()
 	_profile = PackedFloat32Array()
 	_profile_len = 0.0
 	_last_query = Vector3.INF
-	if curve == null or curve.point_count < 2 or not is_inside_tree():
+	if not is_inside_tree():
+		return
+	_dirty = false
+	if curve == null or curve.point_count < 2:
 		return
 	# The Y-flattened query curve: the authored control points (and handles)
 	# projected onto the local y=0 plane.
@@ -351,10 +362,17 @@ func _remesh() -> void:
 		_mesh_instance.mesh = null
 		return
 
-	var st := SurfaceTool.new()
-	st.begin(Mesh.PRIMITIVE_TRIANGLES)
 	var half := road_width * 0.5
 	var steps := maxi(int(ceil(length / mesh_step)), 1)
+	var vert_count := steps * 6
+	var verts := PackedVector3Array()
+	var normals := PackedVector3Array()
+	var uvs := PackedVector2Array()
+	verts.resize(vert_count)
+	normals.resize(vert_count)
+	uvs.resize(vert_count)
+
+	var vi := 0
 	var prev_l := Vector3.ZERO
 	var prev_r := Vector3.ZERO
 	var prev_v := 0.0
@@ -375,18 +393,36 @@ func _remesh() -> void:
 		var r := to_local(Vector3(c.x - perp.x, y, c.y - perp.y))
 		var v := off / texture_length
 		if i > 0:
-			_add_face(st, prev_l, prev_r, l, Vector2(0.0, prev_v), Vector2(1.0, prev_v), Vector2(0.0, v))
-			_add_face(st, prev_r, r, l, Vector2(1.0, prev_v), Vector2(1.0, v), Vector2(0.0, v))
+			vi = _write_face(verts, normals, uvs, vi, prev_l, prev_r, l, Vector2(0.0, prev_v), Vector2(1.0, prev_v), Vector2(0.0, v))
+			vi = _write_face(verts, normals, uvs, vi, prev_r, r, l, Vector2(1.0, prev_v), Vector2(1.0, v), Vector2(0.0, v))
 		prev_l = l
 		prev_r = r
 		prev_v = v
-	_mesh_instance.mesh = st.commit()
+
+	var arrays := []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = verts
+	arrays[Mesh.ARRAY_NORMAL] = normals
+	arrays[Mesh.ARRAY_TEX_UV] = uvs
+	var mesh := ArrayMesh.new()
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	_mesh_instance.mesh = mesh
 	_mesh_instance.material_override = _material()
 
 
-## Add one flat-shaded, up-facing triangle (same clockwise-front-face emission
-## as HexTerrain._add_face, plus per-vertex UVs).
-func _add_face(st: SurfaceTool, v0: Vector3, v1: Vector3, v2: Vector3, uv0: Vector2, uv1: Vector2, uv2: Vector2) -> void:
+## Write one flat-shaded, up-facing triangle (clockwise front-face emission, plus UVs).
+func _write_face(
+	verts: PackedVector3Array,
+	normals: PackedVector3Array,
+	uvs: PackedVector2Array,
+	vi: int,
+	v0: Vector3,
+	v1: Vector3,
+	v2: Vector3,
+	uv0: Vector2,
+	uv1: Vector2,
+	uv2: Vector2
+) -> int:
 	var nrm := (v1 - v0).cross(v2 - v0)
 	if nrm.y < 0.0:
 		var tv := v1
@@ -396,13 +432,17 @@ func _add_face(st: SurfaceTool, v0: Vector3, v1: Vector3, v2: Vector3, uv0: Vect
 		uv1 = uv2
 		uv2 = tuv
 		nrm = -nrm
-	st.set_normal(nrm.normalized())
-	st.set_uv(uv0)
-	st.add_vertex(v0)
-	st.set_uv(uv2)
-	st.add_vertex(v2)
-	st.set_uv(uv1)
-	st.add_vertex(v1)
+	var unit_nrm := nrm.normalized()
+	verts[vi] = v0
+	verts[vi + 1] = v2
+	verts[vi + 2] = v1
+	normals[vi] = unit_nrm
+	normals[vi + 1] = unit_nrm
+	normals[vi + 2] = unit_nrm
+	uvs[vi] = uv0
+	uvs[vi + 1] = uv2
+	uvs[vi + 2] = uv1
+	return vi + 3
 
 
 func _material() -> Material:

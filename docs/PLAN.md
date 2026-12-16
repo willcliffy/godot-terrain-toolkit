@@ -18,7 +18,7 @@ Update this table as each milestone finishes verification:
 | **M3** | `addons/terrain_heightmap` (CPU Noise/Image Heightfields + LOD) | `done` | `./godot.sh --headless --path . --script res://tests/run.gd -- --filter=heightmap` + screenshots |
 | **M4** | `addons/terrain_clipmap` (Procedural GPU Clipmap + Collision) | `done` | `./godot.sh --headless --path . --script res://tests/run.gd -- --filter=clipmap` + GPU windowed check + screenshots |
 | **M5** | `addons/terrain_wfc` (Pure-GDScript Chunked 3D WFC) | `done` | `./godot.sh --headless --path . --script res://tests/run.gd -- --filter=wfc` + screenshots |
-| **M6** | Code review, simplification & cross-addon consistency pass | `pending` | Full test suite + isolation checks + `docs/REVIEW_AND_FOLLOWUPS.md` |
+| **M6** | Code review, simplification & cross-addon consistency pass | `done` | Full test suite + isolation checks + `docs/REVIEW_AND_FOLLOWUPS.md` |
 | **M7** | Final integration, isolation QA across all 5 addons, docs | `pending` | Full test suite + isolation check + launcher load |
 
 ---

@@ -8,8 +8,11 @@ class_name VoxelNoise3DDensity
 ## so the result still reads as terrain. Set ground_falloff to 0 for pure noise
 ## (floating blobs that fill every vertical chunk layer).
 
+## 3D Noise resource sampled in world space.
 @export var noise: Noise = FastNoiseLite.new()
+## Density contribution per unit of noise.
 @export var amplitude: float = 1.0
+## World-space Y where the ground bias term equals zero.
 @export var ground_height: float = 0.0
 ## Distance (in meters) over which the ground term changes by 1. Larger values give
 ## taller, more cave-heavy terrain. 0 disables the ground term.
@@ -19,13 +22,19 @@ func snapshot() -> VoxelDensitySource:
 	return duplicate_deep(Resource.DEEP_DUPLICATE_ALL) as VoxelDensitySource
 
 func fill(origin: Vector3, spacing: float, dims: Vector3i, iso_level: float) -> PackedFloat32Array:
+	var has_noise := noise != null
 	var top := origin.y + (dims.y - 1) * spacing
-	var amp := absf(amplitude)
-	if ground_falloff > 0.0:
+	var amp := absf(amplitude) if (has_noise and VoxelDensitySource.has_unit_noise_bound(noise)) else INF
+	if ground_falloff > 0.0 and amp < INF:
 		# Density is bounded by +-amp plus the ground term at the region's top or bottom.
 		if amp + (ground_height - origin.y) / ground_falloff < iso_level:
 			return PackedFloat32Array()
 		if -amp + (ground_height - top) / ground_falloff > iso_level:
+			return PackedFloat32Array()
+	elif ground_falloff > 0.0 and not has_noise:
+		if (ground_height - origin.y) / ground_falloff < iso_level:
+			return PackedFloat32Array()
+		if (ground_height - top) / ground_falloff > iso_level:
 			return PackedFloat32Array()
 
 	var out := PackedFloat32Array()
@@ -39,7 +48,8 @@ func fill(origin: Vector3, spacing: float, dims: Vector3i, iso_level: float) -> 
 			var wy := origin.y + y * spacing
 			var ground := (ground_height - wy) / ground_falloff if ground_falloff > 0.0 else 0.0
 			for x in dims.x:
-				var d := amplitude * noise.get_noise_3d(origin.x + x * spacing, wy, wz) + ground
+				var n := noise.get_noise_3d(origin.x + x * spacing, wy, wz) if has_noise else 0.0
+				var d := amplitude * n + ground
 				out[i] = d
 				if d < iso_level:
 					has_air = true

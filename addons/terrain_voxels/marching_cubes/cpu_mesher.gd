@@ -39,6 +39,10 @@ static func march(density: PackedFloat32Array, n: int, stride: int, iso: float, 
 	values.resize(8)
 	var cell_size := stride * voxel_size
 
+	var cap := 64
+	faces.resize(cap)
+	var write_idx := 0
+
 	for cz in cells:
 		for cy in cells:
 			var row := padding + d * ((cy * grid_stride + padding) + d * (cz * grid_stride + padding))
@@ -55,12 +59,19 @@ static func march(density: PackedFloat32Array, n: int, stride: int, iso: float, 
 
 				var origin := Vector3(cx, cy, cz) * cell_size
 				var start := offsets[cube]
-				for i in range(start, start + lengths[cube]):
+				var end := start + lengths[cube]
+				if write_idx + lengths[cube] > cap:
+					while write_idx + lengths[cube] > cap:
+						cap *= 2
+					faces.resize(cap)
+				for i in range(start, end):
 					var edge := lookup[i]
 					var a := edge_a[edge]
 					var b := edge_b[edge]
 					var t := (iso - values[a]) / (values[b] - values[a])
-					faces.append(origin + position_offsets[a].lerp(position_offsets[b], t))
+					faces[write_idx] = origin + position_offsets[a].lerp(position_offsets[b], t)
+					write_idx += 1
+	faces.resize(write_idx)
 	return faces
 
 ## Flat per-face normals for faces produced by `march()`.
@@ -68,7 +79,8 @@ static func flat_normals(faces: PackedVector3Array) -> PackedVector3Array:
 	var normals := PackedVector3Array()
 	normals.resize(faces.size())
 	for i in range(0, faces.size(), 3):
-		var n := -(faces[i + 1] - faces[i]).cross(faces[i + 2] - faces[i]).normalized()
+		var raw := -(faces[i + 1] - faces[i]).cross(faces[i + 2] - faces[i])
+		var n := raw.normalized() if raw.length_squared() > 1e-12 else Vector3.UP
 		normals[i] = n
 		normals[i + 1] = n
 		normals[i + 2] = n

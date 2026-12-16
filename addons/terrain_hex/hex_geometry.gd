@@ -11,9 +11,27 @@ extends "hex_lattice.gd"
 ## hex_terrain.gd; this layer only reaches it through the level_at / _rebuild /
 ## _rebuild_resident_meshes virtual hooks.
 
-# --- Elevation params ---
-@export var levels := 10             ## discrete elevation steps
-@export var step_height := 4.0       ## world units per level
+@export_group("Elevation")
+## Discrete elevation steps mapped from base noise across [-levels/2, +levels/2].
+@export var levels := 10:
+	set(value):
+		value = maxi(value, 1)
+		if value == levels:
+			return
+		levels = value
+		_invalidate_heights()
+		if is_inside_tree():
+			_rebuild()
+## World units per elevation level.
+@export var step_height := 4.0:
+	set(value):
+		value = maxf(value, 0.01)
+		if is_equal_approx(value, step_height):
+			return
+		step_height = value
+		_invalidate_heights()
+		if is_inside_tree():
+			_rebuild()
 ## Smoothed vs. stepped view. Toggling at runtime (T key) or in the inspector
 ## re-bakes every resident chunk's mesh in place.
 @export var smooth := true:
@@ -23,9 +41,17 @@ extends "hex_lattice.gd"
 		smooth = value
 		if is_inside_tree():
 			_rebuild_resident_meshes()
-@export var noise: FastNoiseLite     ## seed/frequency/octaves on the resource
+## FastNoiseLite driving terrain elevation (seed/frequency/octaves on the resource).
+@export var noise: FastNoiseLite:
+	set(value):
+		if value == noise:
+			return
+		noise = value
+		_invalidate_heights()
+		if is_inside_tree():
+			_rebuild()
 
-# --- Appearance ---
+@export_group("Appearance")
 ## Optional ground albedo texture. Mapped with WORLD triplanar projection (no
 ## baked UVs), so it stays seamless across chunk borders despite per-chunk local
 ## mesh origins, and wraps over slopes/walls. The gradient below multiplies it.
@@ -48,7 +74,7 @@ extends "hex_lattice.gd"
 		texture_scale = value
 		_refresh_material()
 
-# --- LOD geometry (the bands themselves drive streaming in hex_terrain.gd) ---
+@export_group("LOD")
 ## Outer world-distance radius of each LOD band, finest first. Index = LOD level:
 ## entry 0 is the radius of the full-res ring (LOD 0, the only ring with collision),
 ## entry 1 the next coarser ring's outer edge, etc. A LOD-n chunk is meshed on the
@@ -101,6 +127,17 @@ var _material: StandardMaterial3D
 ## world can't grow it without bound.
 var _height_memo := {}
 const _HEIGHT_MEMO_CAP := 65536
+var _zone_target_cache := {}
+var _cp_scratch: Array[Vector3] = [
+	Vector3.ZERO, Vector3.ZERO, Vector3.ZERO,
+	Vector3.ZERO, Vector3.ZERO, Vector3.ZERO,
+]
+
+
+class _MeshBuf:
+	var verts := PackedVector3Array()
+	var normals := PackedVector3Array()
+	var colors := PackedColorArray()
 
 
 ## Streaming hook implemented by hex_terrain.gd; no-op here (see _rebuild).
@@ -113,6 +150,7 @@ func _rebuild_resident_meshes() -> void:
 ## zone-edit path), or the noise/params (the _rebuild paths).
 func _invalidate_heights() -> void:
 	_height_memo.clear()
+	_zone_target_cache.clear()
 
 
 ## Ensure there is a noise resource: a default Perlin + fBM if unset.
@@ -228,6 +266,8 @@ func _zone_blend(p: Vector2) -> float:
 ## Resolve a zone's effective target height: its `height`, or the natural terrain
 ## height at its center when `auto_height`, optionally snapped to a level.
 func _zone_target(z) -> float:
+	if z.auto_height and _zone_target_cache.has(z):
+		return _zone_target_cache[z]
 	var h: float = z.height
 	if z.auto_height:
 		var c: Vector2 = z.center_world()
@@ -235,6 +275,8 @@ func _zone_target(z) -> float:
 		h = _noise_height_at(axial_to_world(cell.x, cell.y))
 	if z.snap_to_level:
 		h = round(h / step_height) * step_height
+	if z.auto_height:
+		_zone_target_cache[z] = h
 	return h
 
 
@@ -325,13 +367,12 @@ func _macro_corner_heights(p: Vector2i, L: Dictionary) -> PackedFloat32Array:
 ## Bake a chunk's geometry into a fresh ArrayMesh, local to `origin` (world XZ
 ## of the chunk center, for float precision far from the world center).
 func bake_chunk_mesh(center: Vector2i, origin: Vector2, lod: int = 0) -> ArrayMesh:
-	var st := SurfaceTool.new()
-	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var buf := _MeshBuf.new()
 	if lod <= 0:
 		# Full-res path: per-cell top fan + (stepped) wall quads.
 		var offs := corner_offsets(hex_size, 0.0)
 		for coord in chunk_cells(center):
-			_emit_cell(st, coord, origin, offs)
+			_emit_cell(buf, coord, origin, offs)
 	else:
 		# Coarse path: one smooth macro-hex per stride-lattice point. Always
 		# smooth (no walls) — point-sampling discrete bands at a coarse stride
@@ -340,39 +381,44 @@ func bake_chunk_mesh(center: Vector2i, origin: Vector2, lod: int = 0) -> ArrayMe
 		var geom := _macro_geom(lod)
 		var offs := corner_offsets(geom.size, geom.theta)
 		for p in _macro_cells(center, lod):
-			_emit_macro_cell(st, p, L, offs, origin)
+			_emit_macro_cell(buf, p, L, offs, origin)
 	# Skirts only matter where LOD rings of different stride abut; skip them in
 	# single-LOD mode so the original frontier look is untouched.
 	if not lod_distances.is_empty():
-		_emit_skirt(st, center, lod, origin)
-	return st.commit()
+		_emit_skirt(buf, center, lod, origin)
+	var mesh := ArrayMesh.new()
+	if not buf.verts.is_empty():
+		var arrays := []
+		arrays.resize(Mesh.ARRAY_MAX)
+		arrays[Mesh.ARRAY_VERTEX] = buf.verts
+		arrays[Mesh.ARRAY_NORMAL] = buf.normals
+		arrays[Mesh.ARRAY_COLOR] = buf.colors
+		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	return mesh
 
 
 ## Emit a hex top fan (center vertex = average of the six corners) and return
-## the corner vertices — the shared core of _emit_cell and _emit_macro_cell.
+## the shared 6-element corner buffer — the shared core of _emit_cell and _emit_macro_cell.
 ## `hs` is consumed before returning, so passing the shared scratch is safe.
-func _emit_top_fan(st: SurfaceTool, cl: Vector2, offs: PackedVector2Array, hs: PackedFloat32Array, col: Color) -> Array[Vector3]:
+func _emit_top_fan(buf: _MeshBuf, cl: Vector2, offs: PackedVector2Array, hs: PackedFloat32Array, col: Color) -> Array[Vector3]:
 	var center_h := 0.0
 	for k in 6:
 		center_h += hs[k]
+		_cp_scratch[k] = Vector3(cl.x + offs[k].x, hs[k], cl.y + offs[k].y)
 	center_h /= 6.0
-	var cp: Array[Vector3] = []
-	cp.resize(6)
-	for k in 6:
-		cp[k] = Vector3(cl.x + offs[k].x, hs[k], cl.y + offs[k].y)
 	var center_v := Vector3(cl.x, center_h, cl.y)
 	# Wind (center, k+1, k) so the face normal points up.
 	for k in 6:
-		_add_face(st, col, center_v, cp[(k + 1) % 6], cp[k], Vector3.UP)
-	return cp
+		_add_face(buf, col, center_v, _cp_scratch[(k + 1) % 6], _cp_scratch[k], Vector3.UP)
+	return _cp_scratch
 
 
-## Emit one cell's top fan + wall quads into the SurfaceTool (local to origin).
+## Emit one cell's top fan + wall quads into `buf` (local to origin).
 ## `offs` is corner_offsets(hex_size, 0.0), hoisted to bake_chunk_mesh.
-func _emit_cell(st: SurfaceTool, coord: Vector2i, origin: Vector2, offs: PackedVector2Array) -> void:
+func _emit_cell(buf: _MeshBuf, coord: Vector2i, origin: Vector2, offs: PackedVector2Array) -> void:
 	var cl := axial_to_world(coord.x, coord.y) - origin   # chunk-local XZ center
 	var col := cell_color(coord)
-	var cp := _emit_top_fan(st, cl, offs, _cell_corner_heights(coord), col)
+	var cp := _emit_top_fan(buf, cl, offs, _cell_corner_heights(coord), col)
 
 	# Wall quads close vertical steps between cells. Only stepped mode needs
 	# them; smoothed mode is one continuous heightmap with no steps. Stepped
@@ -391,24 +437,24 @@ func _emit_cell(st: SurfaceTool, coord: Vector2i, origin: Vector2, offs: PackedV
 		# Outward = from cell center toward the shared edge midpoint.
 		var mid := (offs[k] + offs[k1]) * 0.5
 		var outward := Vector3(mid.x, 0.0, mid.y)
-		_add_face(st, col, cp[k], a_bot, cp[k1], outward)
-		_add_face(st, col, cp[k1], a_bot, b_bot, outward)
+		_add_face(buf, col, cp[k], a_bot, cp[k1], outward)
+		_add_face(buf, col, cp[k1], a_bot, b_bot, outward)
 
 
 ## Emit one macro-hex (a hex on the level-`lod` sublattice, centered at the real
 ## cell coord `p`) as a smooth top fan. Mirrors _emit_cell's smooth branch but at
 ## the coarse stride; `L`/`offs` are per-chunk invariants hoisted to bake_chunk_mesh.
-func _emit_macro_cell(st: SurfaceTool, p: Vector2i, L: Dictionary, offs: PackedVector2Array, origin: Vector2) -> void:
+func _emit_macro_cell(buf: _MeshBuf, p: Vector2i, L: Dictionary, offs: PackedVector2Array, origin: Vector2) -> void:
 	var cl := axial_to_world(p.x, p.y) - origin
 	var col := cell_color(p)
-	_emit_top_fan(st, cl, offs, _macro_corner_heights(p, L), col)
+	_emit_top_fan(buf, cl, offs, _macro_corner_heights(p, L), col)
 
 
 ## Drop a vertical apron of depth `skirt_depth` along every edge on the chunk's
 ## outer border (an edge whose stride-neighbor macro-cell is in another chunk).
 ## Works for any lod: lod-0 uses real cells + corner_height, coarser lods use the
 ## macro stride + macro corner heights, so the apron always tracks the drawn top.
-func _emit_skirt(st: SurfaceTool, center: Vector2i, lod: int, origin: Vector2) -> void:
+func _emit_skirt(buf: _MeshBuf, center: Vector2i, lod: int, origin: Vector2) -> void:
 	if skirt_depth <= 0.0:
 		return
 	var L := _lattice(lod)
@@ -419,17 +465,23 @@ func _emit_skirt(st: SurfaceTool, center: Vector2i, lod: int, origin: Vector2) -
 	for p in cells:
 		member[p] = true
 	for p in cells:
+		var border_mask := 0
+		for k in 6:
+			var noff := _apply_lattice(L, edge_neighbor_dir(k))
+			if not member.has(p + noff):
+				border_mask |= 1 << k
+		if border_mask == 0:
+			continue
+		var hs := _cell_corner_heights(p) if lod <= 0 else _macro_corner_heights(p, L)
 		var c := axial_to_world(p.x, p.y)
 		var cl := c - origin
 		var col := cell_color(p)
 		for k in 6:
-			# L is identity at lod 0, so this is edge_neighbor_dir(k) there.
-			var noff := _apply_lattice(L, edge_neighbor_dir(k))
-			if member.has(p + noff):
-				continue  # interior edge — neighbor in the same chunk
+			if (border_mask & (1 << k)) == 0:
+				continue
 			var k1 := (k + 1) % 6
-			var h_k := _hex_corner_height(p, k, lod, L)
-			var h_n := _hex_corner_height(p, k1, lod, L)
+			var h_k := hs[k]
+			var h_n := hs[k1]
 			var a_top := Vector3(cl.x + offs[k].x, h_k, cl.y + offs[k].y)
 			var b_top := Vector3(cl.x + offs[k1].x, h_n, cl.y + offs[k1].y)
 			var a_bot := Vector3(a_top.x, h_k - skirt_depth, a_top.z)
@@ -437,8 +489,8 @@ func _emit_skirt(st: SurfaceTool, center: Vector2i, lod: int, origin: Vector2) -
 			# Outward = cell center toward the shared edge midpoint (as the walls).
 			var mid := (offs[k] + offs[k1]) * 0.5
 			var outward := Vector3(mid.x, 0.0, mid.y)
-			_add_face(st, col, a_top, a_bot, b_top, outward)
-			_add_face(st, col, b_top, a_bot, b_bot, outward)
+			_add_face(buf, col, a_top, a_bot, b_top, outward)
+			_add_face(buf, col, b_top, a_bot, b_bot, outward)
 
 
 ## World-Y of corner k of the (macro-)hex at p, routed to the matching height
@@ -470,23 +522,26 @@ func _macro_corner_height(p: Vector2i, k: int, L: Dictionary) -> float:
 	return (cell_height(p) + cell_height(p + na) + cell_height(p + nb)) / 3.0
 
 
-## Add one flat-shaded triangle, orienting it so its normal agrees with ref.
-func _add_face(st: SurfaceTool, col: Color, v0: Vector3, v1: Vector3, v2: Vector3, ref: Vector3) -> void:
+## Add one flat-shaded triangle to `buf`, orienting it so its normal agrees with ref.
+func _add_face(buf: _MeshBuf, col: Color, v0: Vector3, v1: Vector3, v2: Vector3, ref: Vector3) -> void:
 	var nrm := (v1 - v0).cross(v2 - v0)
 	if nrm.dot(ref) < 0.0:
 		var tmp := v1
 		v1 = v2
 		v2 = tmp
 		nrm = -nrm
-	# SurfaceTool keeps the last-set attributes for subsequent vertices, so set
-	# color/normal once per face. Godot treats CLOCKWISE winding as the front
-	# face, opposite the standard CCW the cross product assumes — emit reversed
-	# so the lit side is visible.
-	st.set_color(col)
-	st.set_normal(nrm.normalized())
-	st.add_vertex(v0)
-	st.add_vertex(v2)
-	st.add_vertex(v1)
+	# Godot treats CLOCKWISE winding as the front face, opposite the standard CCW
+	# the cross product assumes — emit reversed (v0, v2, v1) so the lit side is visible.
+	var unit_nrm := nrm.normalized()
+	buf.verts.push_back(v0)
+	buf.verts.push_back(v2)
+	buf.verts.push_back(v1)
+	buf.normals.push_back(unit_nrm)
+	buf.normals.push_back(unit_nrm)
+	buf.normals.push_back(unit_nrm)
+	buf.colors.push_back(col)
+	buf.colors.push_back(col)
+	buf.colors.push_back(col)
 
 
 ## Overridable per-cell color seam. The default preserves the elevation ramp;

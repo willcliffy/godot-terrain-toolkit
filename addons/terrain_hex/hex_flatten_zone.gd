@@ -65,12 +65,21 @@ func _enter_tree() -> void:
 	if _terrain != null:
 		_terrain._register_zone(self)
 	set_notify_transform(true)
+	update_configuration_warnings()
 
 
 func _exit_tree() -> void:
 	if _terrain != null:
 		_terrain._unregister_zone(self)
 		_terrain = null
+	update_configuration_warnings()
+
+
+func _get_configuration_warnings() -> PackedStringArray:
+	var warnings := PackedStringArray()
+	if _terrain == null:
+		warnings.append("Place HexFlattenZone3D as a descendant of a HexTerrain node.")
+	return warnings
 
 
 ## Moving the node in the editor re-flattens at the new position.
