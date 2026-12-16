@@ -47,11 +47,14 @@ func enter(planet: Node3D) -> void:
 	_overlap = s.voxel_size
 	planet._set_overlap(_overlap)
 	_terrain = VoxelTerrain.new()
-	# Stream using this frame's rebased observer and active planet LOD (priority 10).
-	_terrain.process_priority = 15
+	# Run before standalone auto_update_lod (planet.process_priority - 1) so covered_radius
+	# reads this frame's streaming progress; external hosts run at priority 10 while near uses 15.
+	_terrain.process_priority = planet.process_priority - 1 if planet.auto_update_lod else 15
 	_terrain.name = "NearTerrain"
 	_terrain.settings = s
-	_terrain.generate_collision = false
+	_terrain.generate_collision = planet.generate_collision
+	_terrain.collision_layer = planet.collision_layer
+	_terrain.collision_mask = planet.collision_mask
 	_terrain.max_jobs = cfg.max_jobs
 	_terrain.gpu_batch_size = cfg.gpu_batch_size
 	_terrain.gpu_buffer_budget_mib = cfg.gpu_buffer_budget_mib
@@ -105,9 +108,17 @@ func _poll_release() -> void:
 # The planet's viewer is the terrain's only viewer; follow it if the host replaces it
 # (an invalid viewer makes is_ready() false, which releases this tier).
 func _sync_viewer() -> void:
+	if _terrain == null or not is_instance_valid(_terrain):
+		return
 	var v: Variant = _planet.viewer
 	if _viewer_valid(v) and _terrain.viewer != v:
 		_terrain.viewer = v
+	if _terrain.generate_collision != _planet.generate_collision:
+		_terrain.generate_collision = _planet.generate_collision
+	if _terrain.collision_layer != _planet.collision_layer:
+		_terrain.collision_layer = _planet.collision_layer
+	if _terrain.collision_mask != _planet.collision_mask:
+		_terrain.collision_mask = _planet.collision_mask
 
 static func _viewer_valid(v: Variant) -> bool:
 	return is_instance_valid(v) and (v as Node3D) != null and (v as Node3D).is_inside_tree()

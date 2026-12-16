@@ -92,6 +92,8 @@ signal chunk_collision_ready(key: Vector3i, has_geometry: bool)
 @export_range(1, 8192, 1, "or_greater", "suffix:MiB") var gpu_buffer_budget_mib: int = VoxelMarchingCubesGPU.DEFAULT_BUFFER_BUDGET_MIB
 ## Maximum completed GPU meshes uploaded to the scene per frame.
 @export_range(1, 16) var gpu_mesh_uploads_per_frame: int = 2
+## Maximum completed CPU mesh/collision chunk uploads applied to the scene per frame.
+@export_range(1, 32) var cpu_uploads_per_frame: int = 2
 
 @export_group("Editor")
 ## Streams terrain automatically inside the Godot editor when enabled (heavy; opt-in).
@@ -145,6 +147,7 @@ var _gpu_batch_size: int
 var _gpu_buffer_budget_mib: int
 var _gpu_queue: Array = []          # [request, density]
 var _gpu_upload_queue: Array = []   # [request, positions, normals]
+var _cpu_upload_queue: Array = []   # completed worker results awaiting main-thread attach/cook
 var _job_queue: Array[Vector3i] = []
 var _tasks: Array[int] = []
 var _results: Array = []
@@ -274,6 +277,7 @@ func regenerate() -> void:
 		_free_chunk(key)
 	_gpu_queue.clear()
 	_gpu_upload_queue.clear()
+	_cpu_upload_queue.clear()
 	_job_queue.clear()
 	_last_viewer_cells.clear()
 	_mesh_keys.clear()
@@ -300,10 +304,9 @@ func stop_streaming() -> void:
 func is_idle() -> bool:
 	if not _tasks.is_empty():
 		return false
-	# A live mesher reports no free slots exactly while a dispatched batch is in flight.
-	if _gpu != null and _gpu.free_slot_count() == 0:
+	if _gpu != null and _gpu.is_busy():
 		return false
-	if not (_job_queue.is_empty() and _gpu_queue.is_empty() and _gpu_upload_queue.is_empty()):
+	if not (_job_queue.is_empty() and _gpu_queue.is_empty() and _gpu_upload_queue.is_empty() and _cpu_upload_queue.is_empty()):
 		return false
 	_results_mutex.lock()
 	var pending := not _results.is_empty()
@@ -571,6 +574,7 @@ func _discard_queued_work() -> void:
 	_job_queue.clear()
 	_gpu_queue.clear()
 	_gpu_upload_queue.clear()
+	_cpu_upload_queue.clear()
 
 ## Stopped mode, once per frame: lets in-flight work finish without applying any of it.
 func _discard_in_flight() -> void:
@@ -619,13 +623,18 @@ func _run_job(request: ChunkRequest, s: VoxelTerrainSettings, want_mesh: bool, w
 
 func _drain_results() -> void:
 	_results_mutex.lock()
-	var results := _results
-	_results = []
+	if not _results.is_empty():
+		_cpu_upload_queue.append_array(_results)
+		_results.clear()
 	_results_mutex.unlock()
 
-	for result in results:
+	var budget := maxi(1, cpu_uploads_per_frame)
+	var uploads := 0
+	while uploads < budget and not _cpu_upload_queue.is_empty():
 		if _streaming_stopped:
+			_cpu_upload_queue.clear()
 			break  # a completion signal handler stopped streaming; drop the rest
+		var result: Dictionary = _cpu_upload_queue.pop_front()
 		var request: ChunkRequest = result.request
 		var key := request.key
 		var chunk := _chunk_for_request(request)
@@ -636,11 +645,16 @@ func _drain_results() -> void:
 			chunk.empty = true
 			_notify_completed(key, chunk)
 			continue
+		var heavy := false
 		if result.has("collision") and _wants_collision(key) and not chunk.has_collision:
+			heavy = heavy or not (result.collision as PackedVector3Array).is_empty()
 			_apply_collision(key, chunk, result.collision)
 			if _chunk_for_request(request) == null:
+				if heavy:
+					uploads += 1
 				continue  # a collision signal handler can regenerate the terrain
 		if result.has("positions"):
+			heavy = heavy or not (result.positions as PackedVector3Array).is_empty()
 			_apply_mesh(key, chunk, result.positions, result.normals)
 		elif result.has("density") and _wants_mesh(key):
 			chunk.gpu_queued = true
@@ -649,6 +663,8 @@ func _drain_results() -> void:
 			_notify_completed(key, chunk)
 		if _chunk_for_request(request) != null and _needs_job(key):
 			_job_queue.append(key)  # viewer moved while the job ran
+		if heavy:
+			uploads += 1
 
 func _chunk_for_request(request: ChunkRequest) -> Chunk:
 	var chunk: Chunk = _chunks.get(request.key)
@@ -657,17 +673,19 @@ func _chunk_for_request(request: ChunkRequest) -> Chunk:
 func _dispatch_gpu() -> void:
 	if _gpu == null or _gpu_queue.is_empty():
 		return
-	# Allow a batch to overlap uploads while keeping the completed results bounded.
-	if _gpu_upload_queue.size() >= gpu_batch_size:
-		return
-	var batch := []
-	var available_slots := _gpu.free_slot_count()
-	while batch.size() < available_slots and not _gpu_queue.is_empty():
-		var job: Array = _gpu_queue.pop_front()
-		var chunk := _chunk_for_request(job[0])
-		if chunk != null and not chunk.has_mesh:
-			batch.append(job)
-	_gpu.dispatch(batch, _generation_settings.iso_level, _generation_settings.voxel_size)
+	while not _gpu_queue.is_empty() and _gpu_upload_queue.size() < gpu_batch_size * 2:
+		var available_slots := _gpu.free_slot_count()
+		if available_slots <= 0:
+			return
+		var batch := []
+		while batch.size() < available_slots and not _gpu_queue.is_empty():
+			var job: Array = _gpu_queue.pop_front()
+			var chunk := _chunk_for_request(job[0])
+			if chunk != null and not chunk.has_mesh:
+				batch.append(job)
+		if batch.is_empty():
+			continue
+		_gpu.dispatch(batch, _generation_settings.iso_level, _generation_settings.voxel_size)
 
 func _upload_gpu_meshes() -> void:
 	var remaining := maxi(1, gpu_mesh_uploads_per_frame)

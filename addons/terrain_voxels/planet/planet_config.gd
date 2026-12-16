@@ -238,7 +238,7 @@ func resolved_navigable_radius() -> float:
 ## navigable radius; each with a 10% exit margin.
 func default_tiers() -> Array[VoxelPlanetLodTier]:
 	var near_enter := resolved_navigable_radius() - radius
-	var mid_enter := MID_ENTER_RADII * radius
+	var mid_enter := maxf(MID_ENTER_RADII * radius, near_enter * 2.0)
 	return [
 		_tier(&"far", INF, 0.0),
 		_tier(&"mid", mid_enter, EXIT_MARGIN_FRACTION * mid_enter),

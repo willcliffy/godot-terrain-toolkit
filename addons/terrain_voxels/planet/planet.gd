@@ -52,12 +52,26 @@ const FAR_PROXY_RINGS := 24
 			set_process(auto_update_lod and (not Engine.is_editor_hint() or preview_in_editor))
 
 @export_group("Collision")
-## Enables near-terrain ConcavePolygonShape3D collision (applied in R3).
-@export var generate_collision: bool = false
+## Enables near-terrain ConcavePolygonShape3D collision on active near chunks.
+@export var generate_collision: bool = false:
+	set(value):
+		if generate_collision == value:
+			return
+		generate_collision = value
+		if near_terrain() != null:
+			near_terrain().generate_collision = value
 ## Physics layers assigned to near-terrain collision bodies.
-@export_flags_3d_physics var collision_layer: int = 1
+@export_flags_3d_physics var collision_layer: int = 1:
+	set(value):
+		collision_layer = value
+		if near_terrain() != null:
+			near_terrain().collision_layer = value
 ## Physics layers scanned by near-terrain collision bodies.
-@export_flags_3d_physics var collision_mask: int = 1
+@export_flags_3d_physics var collision_mask: int = 1:
+	set(value):
+		collision_mask = value
+		if near_terrain() != null:
+			near_terrain().collision_mask = value
 
 @export_group("Editor")
 ## Updates planet LOD preview automatically inside the Godot editor when enabled (opt-in).
@@ -532,6 +546,7 @@ func _apply_surface_palette() -> void:
 		m.set_shader_parameter("color_steep", config.color_steep)
 
 func _update_atmosphere() -> void:
+	_sync_surface_fog()
 	if _atmosphere_radius == 0.0:
 		if _atmosphere_shell != null:
 			_atmosphere_shell.free()
@@ -552,6 +567,19 @@ func _update_atmosphere() -> void:
 	var material := _atmosphere_shell.material_override as ShaderMaterial
 	material.set_shader_parameter("atmosphere_color", config.atmosphere_color)
 	material.set_shader_parameter("atmosphere_density", config.atmosphere_density)
+	_sync_surface_fog()
+
+
+func _sync_surface_fog() -> void:
+	if _materials.size() <= LAYER_NEAR:
+		return
+	var mat := _materials[LAYER_NEAR]
+	if config != null and config.has_atmosphere:
+		mat.set_shader_parameter("fog_color", config.atmosphere_color)
+		mat.set_shader_parameter("fog_density", clampf(config.atmosphere_density * 0.45, 0.0, 1.0))
+		mat.set_shader_parameter("fog_depth_end", maxf(config.atmosphere_height * 4.0, 1000.0))
+	else:
+		mat.set_shader_parameter("fog_density", 0.0)
 
 func _push_hide_now() -> void:
 	for layer in [LAYER_MID, LAYER_NEAR]:
