@@ -6,7 +6,6 @@ Pure-GDScript CPU heightmap terrain plugin for **Godot 4.7.2**, supporting both 
 
 - ![Streamed Noise LOD Overview](../../docs/screenshots/heightmap/noise_lod_overview.png)
 - ![Finite Image Heightmap](../../docs/screenshots/heightmap/image_heightmap.png)
-- ![Streamed LOD Ridge Closeup](../../docs/screenshots/heightmap/lod_closeup.png)
 
 ## Features
 
