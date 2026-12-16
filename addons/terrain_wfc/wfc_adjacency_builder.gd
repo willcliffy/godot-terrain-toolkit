@@ -32,7 +32,9 @@ const WfcPrototypeScript := preload("wfc_prototype.gd")
 
 ## Expands `modules` across allowed Y-rotations (0/90/180/270 deg) and computes
 ## 6-direction `valid_neighbors` and `valid_neighbor_indices` for every prototype.
-static func build_from_modules(modules: Array) -> Array[WfcPrototype]:
+## When `inferred_tags` is provided (from `infer_face_signatures_from_meshes`), reads face
+## tags from it without altering the socket strings stored on `modules`.
+static func build_from_modules(modules: Array, inferred_tags: Dictionary = {}) -> Array[WfcPrototype]:
 	var protos: Array[WfcPrototype] = []
 	var seen_ids := {}
 
@@ -43,6 +45,9 @@ static func build_from_modules(modules: Array) -> Array[WfcPrototype]:
 		var base_id := mod.id.strip_edges()
 		if base_id.is_empty():
 			base_id = "module_%d" % protos.size()
+
+		var has_inferred := inferred_tags.has(mod)
+		var mod_tags: PackedStringArray = inferred_tags[mod] if has_inferred else PackedStringArray()
 
 		var rotations: Array[int] = [0]
 		if mod.allow_rotations:
@@ -72,10 +77,13 @@ static func build_from_modules(modules: Array) -> Array[WfcPrototype]:
 			# Therefore world direction `d` receives local face `(d - rot + 4) % 4`.
 			for d in 4:
 				var local_d := (d - rot + 4) % 4
-				proto.set_face_tag(d, mod.get_face_tag(local_d))
+				var tag := mod_tags[local_d] if has_inferred else mod.get_face_tag(local_d)
+				proto.set_face_tag(d, tag)
 
-			proto.pos_y = _rotate_vertical_tag(mod.pos_y, rot)
-			proto.neg_y = _rotate_vertical_tag(mod.neg_y, rot)
+			var pos_y_tag := mod_tags[DIR_POS_Y] if has_inferred else mod.pos_y
+			var neg_y_tag := mod_tags[DIR_NEG_Y] if has_inferred else mod.neg_y
+			proto.pos_y = _rotate_vertical_tag(pos_y_tag, rot)
+			proto.neg_y = _rotate_vertical_tag(neg_y_tag, rot)
 			proto.ensure_neighbor_slots()
 			protos.append(proto)
 
@@ -136,51 +144,71 @@ static func sockets_match(tag_a: String, tag_b: String) -> bool:
 	return base_a == base_b
 
 
-## Analyzes modular meshes directly inside Godot (using Mesh surface arrays) to infer
-## 6-face socket signatures for each WfcModule in `modules`.
-## Horizontal faces encode mirror-paired tags across opposite faces so asymmetric profiles
-## (such as cliffs and ramps) pair accurately without flipping normals.
+## Analyzes modular meshes directly inside Godot (using Mesh surface arrays) and returns
+## inferred 6-face socket signatures (`{WfcModule -> PackedStringArray(6)}`) without
+## mutating authored socket fields on the input `WfcModule` resources.
 static func infer_face_signatures_from_meshes(
 	modules: Array,
 	cell_size: Vector3,
 	tolerance: float = 0.01
-) -> void:
+) -> Dictionary:
 	var half := cell_size * 0.5
 	var step := maxf(tolerance, 0.002)
+	var result := {}
 
 	for item in modules:
 		if item == null or not (item is WfcModuleScript):
 			continue
 		var mod := item as WfcModule
+		var tags := PackedStringArray(["", "", "", "", "", ""])
 		if mod.is_empty:
 			for d in 6:
-				mod.set_face_tag(d, "mesh_empty")
+				tags[d] = "mesh_empty"
+			result[mod] = tags
 			continue
 
 		var triangles := _extract_module_triangles(mod)
 		if triangles.is_empty():
 			for d in 6:
-				mod.set_face_tag(d, "mesh_empty")
+				tags[d] = "mesh_empty"
+			result[mod] = tags
 			continue
 
 		for d in 4:
 			var sig := _build_horizontal_face_signature(triangles, d, half, tolerance, step)
 			if sig.is_empty():
-				mod.set_face_tag(d, "mesh_empty")
+				tags[d] = "mesh_empty"
 			else:
 				var sig_mirror := _build_horizontal_face_signature(triangles, d, half, tolerance, step, true)
 				if sig == sig_mirror:
-					mod.set_face_tag(d, "mesh_%s" % _short_hash(sig))
+					tags[d] = "mesh_%s" % _short_hash(sig)
 				else:
 					var lo := sig if sig < sig_mirror else sig_mirror
 					var hi := sig_mirror if sig < sig_mirror else sig
 					var pair_id := _short_hash("%s|%s" % [lo, hi])
 					var suffix := ":a" if sig < sig_mirror else ":b"
-					mod.set_face_tag(d, "mesh_%s%s" % [pair_id, suffix])
+					tags[d] = "mesh_%s%s" % [pair_id, suffix]
 
 		for d in [DIR_POS_Y, DIR_NEG_Y]:
-			var tag_y := _build_vertical_face_tag(triangles, d, half, tolerance, step)
-			mod.set_face_tag(d, tag_y)
+			tags[d] = _build_vertical_face_tag(triangles, d, half, tolerance, step)
+
+		result[mod] = tags
+
+	return result
+
+
+## Infers mesh boundary signatures and explicitly writes them back onto each input `WfcModule`.
+static func bake_inferred_tags_to_modules(
+	modules: Array,
+	cell_size: Vector3,
+	tolerance: float = 0.01
+) -> Dictionary:
+	var tags_by_mod := infer_face_signatures_from_meshes(modules, cell_size, tolerance)
+	for mod in tags_by_mod:
+		var tags: PackedStringArray = tags_by_mod[mod]
+		for d in 6:
+			(mod as WfcModule).set_face_tag(d, tags[d])
+	return tags_by_mod
 
 
 ## Normalizes boundary constraint strings (`"bot"` / `"ground"` -> `"bottom"`).

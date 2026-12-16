@@ -16,7 +16,7 @@ Update this table as each refactor milestone finishes verification:
 | **R2** | Phase 1 | `HexTerrain` public API, shared `HexZone3D` base, demo/test decoupling | `done` | `.\godot.ps1 --headless --path . --script res://tests/run.gd '--' --filter=hex` |
 | **R3** | Phase 2 | `terrain_voxels`: CPU throttling, GPU pipelining, `VoxelPlanet` polish | `done` | `--filter=voxels` + `test_voxel_gpu_compute.gd` + `bench_run.gd` / `bench_voxels_gpu.gd` |
 | **R4** | Phase 2 | `terrain_hex`: async `WorkerThreadPool` chunk baking & bounded height memo | `done` | `--filter=hex` + `bench_run.gd '--' --filter=hex` |
-| **R5** | Phase 2 | `terrain_wfc`: 1D grid + entropy buckets, non-mutating mesh inference, live MultiMesh | `pending` | `--filter=wfc` + `bench_run.gd '--' --filter=wfc` + WFC demo verification |
+| **R5** | Phase 2 | `terrain_wfc`: 1D grid + entropy buckets, non-mutating mesh inference, live MultiMesh | `done` | `--filter=wfc` + `bench_run.gd '--' --filter=wfc` + WFC demo verification |
 | **R6** | Phase 3 | `terrain_heightmap` & `terrain_clipmap` inspector/shader polish | `pending` | `--filter=heightmap` + `--filter=clipmap` + `test_clipmap_gpu.gd` |
 | **R7** | Phase 3 | Full regression QA, screenshot refresh, `docs/BENCHMARKS.md` & docs sync | `pending` | Full test suite + `bench_run.gd` + GPU tests + all 5 isolation checks |
 

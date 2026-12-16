@@ -44,6 +44,8 @@ signal generation_completed(success: bool)
 @export var seed: int = 1042
 ## Maximum per-chunk backtrack retries before escalating to a full-map seed retry.
 @export_range(0, 64, 1) var max_retries: int = 16
+## Maximum full-map seed retries after chunk backtracking is exhausted.
+@export_range(0, 32, 1) var max_map_retries: int = 6
 
 @export_group("Execution & Rendering")
 ## Automatically runs `generate()` during `_ready()`.
@@ -87,7 +89,12 @@ signal generation_completed(success: bool)
 var _map = null
 var _visual_root: Node3D = null
 var _live_cell_nodes: Dictionary = {}
+var _live_mesh_batches: Dictionary = {} # Mesh -> {mmi, mm, count, slots}
+var _live_cell_entries: Dictionary = {} # Vector3i -> {mesh, slot}
 var _live_preview_mm: MultiMeshInstance3D = null
+var _preview_positions: Array[Vector3i] = []
+var _preview_slot_map: Dictionary = {} # Vector3i -> int
+var _preview_count: int = 0
 var _live_active: bool = false
 var _last_chunk_reported: int = 0
 var _worker_task_id: int = -1
@@ -151,41 +158,42 @@ func _process(_delta: float) -> void:
 	if not _live_active or _map == null:
 		return
 
+	var emit_changes := cells_changed.has_connections()
 	var batch_changes: Array = []
-	var dirty_positions := {}
-	for _s in steps_per_frame:
-		if _map.finished:
-			break
-		var step_changed: Array[Vector3i] = _map.step_collapse()
-		for pos in step_changed:
-			dirty_positions[pos] = true
+	var dirty_indices: Array[int] = _map.step_collapse_batch(steps_per_frame)
 
 	while _last_chunk_reported < _map.current_chunk_index:
 		chunk_completed.emit(_last_chunk_reported)
 		_last_chunk_reported += 1
 
-	for pos in dirty_positions.keys():
-		var cell = _map.get_cell(pos)
-		if cell == null:
-			continue
-		_update_live_cell_visual(pos, cell)
-		var pid := ""
-		if cell.entropy == 1 and cell.collapsed_index >= 0:
-			pid = tileset.prototypes[cell.collapsed_index].id
-		batch_changes.append({
-			"position": pos,
-			"prototype_id": pid,
-			"entropy": cell.entropy,
-		})
+	var preview_enabled := show_uncollapsed_preview
+	var map_cells: Array = _map._cells
+	var map_positions: Array[Vector3i] = _map._cell_positions
+	var pcount: int = _map.proto_count
+	for idx in dirty_indices:
+		var cell = map_cells[idx]
+		var pos: Vector3i = map_positions[idx]
+		var ent: int = cell.entropy
+		if ent == 1 or _live_cell_entries.has(pos) or _live_cell_nodes.has(pos):
+			_update_live_cell_visual(pos, cell)
+		if preview_enabled and ((ent > 1 and ent < pcount) or _preview_slot_map.has(pos)):
+			_update_live_preview_cell(pos, cell)
+		if emit_changes:
+			var pid := ""
+			if ent == 1 and cell.collapsed_index >= 0:
+				pid = tileset.prototypes[cell.collapsed_index].id
+			batch_changes.append({
+				"position": pos,
+				"prototype_id": pid,
+				"entropy": ent,
+			})
 
-	if show_uncollapsed_preview:
-		_refresh_live_preview_multimesh()
-
-	if not batch_changes.is_empty():
+	if emit_changes and not batch_changes.is_empty():
 		cells_changed.emit(batch_changes)
 
 	if _map.finished:
 		_live_active = false
+		_finalize_live_mesh_batches()
 		_clear_live_preview_multimesh()
 		_last_elapsed_ms = float(Time.get_ticks_msec() - _gen_start_msec)
 		_map.failed_cells = _map.count_contradictions()
@@ -219,13 +227,14 @@ func generate(force_sync: bool = false) -> void:
 
 	_gen_start_msec = Time.get_ticks_msec()
 	_last_chunk_reported = 0
-	_map = WfcMapScript.new(tileset, map_size, chunk_size, chunk_overlap, seed, max_retries)
+	_map = WfcMapScript.new(tileset, map_size, chunk_size, chunk_overlap, seed, max_retries, max_map_retries)
 	_ensure_visual_root()
 
 	if live_mode and not force_sync:
 		_live_active = true
+		_init_live_mesh_batches()
 		if show_uncollapsed_preview:
-			_refresh_live_preview_multimesh()
+			_init_live_preview_multimesh()
 		return
 
 	if use_worker_thread and not force_sync and not OS.has_feature("headless"):
@@ -353,6 +362,11 @@ func _ensure_visual_root() -> void:
 
 func _clear_visuals() -> void:
 	_live_cell_nodes.clear()
+	_live_mesh_batches.clear()
+	_live_cell_entries.clear()
+	_preview_positions.clear()
+	_preview_slot_map.clear()
+	_preview_count = 0
 	_live_preview_mm = null
 	if _visual_root != null and is_instance_valid(_visual_root):
 		remove_child(_visual_root)
@@ -455,6 +469,66 @@ func _build_collision_bodies() -> void:
 		_visual_root.add_child(body)
 
 
+func _init_live_mesh_batches() -> void:
+	if tileset == null:
+		return
+	for p: WfcPrototype in tileset.prototypes:
+		if p != null and not p.is_empty and p.scene == null and p.mesh != null:
+			_get_or_create_live_batch(p.mesh)
+
+
+func _get_or_create_live_batch(mesh_res: Mesh) -> Dictionary:
+	if _live_mesh_batches.has(mesh_res):
+		return _live_mesh_batches[mesh_res]
+	var mm := MultiMesh.new()
+	mm.transform_format = MultiMesh.TRANSFORM_3D
+	mm.mesh = mesh_res
+	mm.instance_count = 64
+	mm.visible_instance_count = 0
+
+	var mmi := MultiMeshInstance3D.new()
+	mmi.name = "Batch_%d" % _live_mesh_batches.size()
+	mmi.multimesh = mm
+	_visual_root.add_child(mmi)
+
+	var slots: Array[Vector3i] = []
+	slots.resize(64)
+	var batch := {
+		"mmi": mmi,
+		"mm": mm,
+		"count": 0,
+		"slots": slots,
+	}
+	_live_mesh_batches[mesh_res] = batch
+	return batch
+
+
+func _remove_live_mesh_entry(pos: Vector3i) -> void:
+	if not _live_cell_entries.has(pos):
+		return
+	var entry: Dictionary = _live_cell_entries[pos]
+	_live_cell_entries.erase(pos)
+	var batch: Dictionary = _live_mesh_batches[entry["mesh"]]
+	var mm: MultiMesh = batch["mm"]
+	var count: int = batch["count"]
+	var slot: int = entry["slot"]
+	var last := count - 1
+	var slots: Array[Vector3i] = batch["slots"]
+	if slot != last and last >= 0:
+		var moved_pos: Vector3i = slots[last]
+		mm.set_instance_transform(slot, mm.get_instance_transform(last))
+		slots[slot] = moved_pos
+		_live_cell_entries[moved_pos]["slot"] = slot
+	count = maxi(0, last)
+	batch["count"] = count
+	mm.visible_instance_count = count
+
+
+func _finalize_live_mesh_batches() -> void:
+	# MultiMesh.visible_instance_count already bounds active instances cleanly without reallocating GPU buffers.
+	pass
+
+
 func _update_live_cell_visual(pos: Vector3i, cell) -> void:
 	if _live_cell_nodes.has(pos):
 		var old_node: Node = _live_cell_nodes[pos]
@@ -463,72 +537,146 @@ func _update_live_cell_visual(pos: Vector3i, cell) -> void:
 		_live_cell_nodes.erase(pos)
 
 	if cell.entropy != 1 or cell.collapsed_index < 0:
+		_remove_live_mesh_entry(pos)
 		return
 
 	var proto := tileset.prototypes[cell.collapsed_index]
 	if proto == null or proto.is_empty:
+		_remove_live_mesh_entry(pos)
 		return
 
 	var xform := _cell_transform(pos, proto.mesh_rotation)
 	if proto.scene != null:
+		_remove_live_mesh_entry(pos)
 		var inst := proto.scene.instantiate()
 		if inst is Node3D:
 			(inst as Node3D).transform = xform
 		_visual_root.add_child(inst)
 		_live_cell_nodes[pos] = inst
 	elif proto.mesh != null:
-		var mi := MeshInstance3D.new()
-		mi.mesh = proto.mesh
-		mi.transform = xform
-		_visual_root.add_child(mi)
-		_live_cell_nodes[pos] = mi
+		if _live_cell_entries.has(pos):
+			var prev: Dictionary = _live_cell_entries[pos]
+			if prev["mesh"] == proto.mesh:
+				var prev_mm: MultiMesh = _live_mesh_batches[proto.mesh]["mm"]
+				prev_mm.set_instance_transform(int(prev["slot"]), xform)
+				return
+			_remove_live_mesh_entry(pos)
+		var batch := _get_or_create_live_batch(proto.mesh)
+		var mm: MultiMesh = batch["mm"]
+		var count: int = batch["count"]
+		var slots: Array[Vector3i] = batch["slots"]
+		if count >= mm.instance_count:
+			var new_cap := maxi(64, mm.instance_count * 2)
+			var saved: Array[Transform3D] = []
+			saved.resize(count)
+			for i in count:
+				saved[i] = mm.get_instance_transform(i)
+			mm.instance_count = new_cap
+			for i in count:
+				mm.set_instance_transform(i, saved[i])
+			slots.resize(new_cap)
+		mm.set_instance_transform(count, xform)
+		slots[count] = pos
+		_live_cell_entries[pos] = {"mesh": proto.mesh, "slot": count}
+		count += 1
+		batch["count"] = count
+		mm.visible_instance_count = count
+	else:
+		_remove_live_mesh_entry(pos)
 
 
-func _refresh_live_preview_multimesh() -> void:
+func _ensure_live_preview_multimesh() -> void:
 	if _map == null or _map.proto_count <= 1:
 		return
 	_ensure_visual_root()
-	if _live_preview_mm == null or not is_instance_valid(_live_preview_mm):
-		var box := BoxMesh.new()
-		box.size = tileset.cell_size * 0.45
-		var mat := StandardMaterial3D.new()
-		mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-		mat.albedo_color = Color(0.45, 0.78, 0.95, 0.22)
-		mat.roughness = 0.9
-		box.material = mat
+	if _live_preview_mm != null and is_instance_valid(_live_preview_mm):
+		return
+	var box := BoxMesh.new()
+	box.size = tileset.cell_size * 0.45
+	var mat := StandardMaterial3D.new()
+	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	mat.albedo_color = Color(0.45, 0.78, 0.95, 0.22)
+	mat.roughness = 0.9
+	box.material = mat
 
-		var mm := MultiMesh.new()
-		mm.transform_format = MultiMesh.TRANSFORM_3D
-		mm.mesh = box
+	var mm := MultiMesh.new()
+	mm.transform_format = MultiMesh.TRANSFORM_3D
+	mm.mesh = box
+	var cap := maxi(64, _map.get_total_cells() / 2)
+	mm.instance_count = cap
+	mm.visible_instance_count = 0
+	_preview_positions.resize(cap)
+	_preview_slot_map.clear()
+	_preview_count = 0
 
-		_live_preview_mm = MultiMeshInstance3D.new()
-		_live_preview_mm.name = "LiveEntropyPreview"
-		_live_preview_mm.multimesh = mm
-		_visual_root.add_child(_live_preview_mm)
+	_live_preview_mm = MultiMeshInstance3D.new()
+	_live_preview_mm.name = "LiveEntropyPreview"
+	_live_preview_mm.multimesh = mm
+	_visual_root.add_child(_live_preview_mm)
 
-	var xforms: Array[Transform3D] = []
-	var csize := tileset.cell_size
-	var denom := float(maxi(1, _map.proto_count))
-	for x in _map.size.x:
-		for y in _map.size.y:
-			for z in _map.size.z:
-				var cell = _map.get_cell(Vector3i(x, y, z))
-				if cell == null or cell.entropy <= 1:
-					continue
-				# Only preview lower/constrained cells so the scene stays readable
-				if cell.entropy >= _map.proto_count:
-					continue
-				var scale_val := clampf(float(cell.entropy) / denom, 0.2, 0.9)
-				var center := (Vector3(x, y, z) + Vector3(0.5, 0.5, 0.5)) * csize
-				xforms.append(Transform3D(Basis.IDENTITY.scaled(Vector3.ONE * scale_val), center))
 
-	var mm_res := _live_preview_mm.multimesh
-	mm_res.instance_count = xforms.size()
-	for i in xforms.size():
-		mm_res.set_instance_transform(i, xforms[i])
+func _init_live_preview_multimesh() -> void:
+	_ensure_live_preview_multimesh()
+	if _live_preview_mm == null:
+		return
+	for pos: Vector3i in _map._cell_positions:
+		var cell = _map.get_cell(pos)
+		if cell != null:
+			_update_live_preview_cell(pos, cell)
+
+
+func _update_live_preview_cell(pos: Vector3i, cell) -> void:
+	if _map == null or _map.proto_count <= 1:
+		return
+	_ensure_live_preview_multimesh()
+	if _live_preview_mm == null:
+		return
+	var mm := _live_preview_mm.multimesh
+	var ent: int = cell.entropy
+	var should_show: bool = ent > 1 and ent < int(_map.proto_count)
+	if not should_show:
+		if _preview_slot_map.has(pos):
+			var slot: int = _preview_slot_map[pos]
+			_preview_slot_map.erase(pos)
+			var last := _preview_count - 1
+			if slot != last and last >= 0:
+				var moved_pos: Vector3i = _preview_positions[last]
+				mm.set_instance_transform(slot, mm.get_instance_transform(last))
+				_preview_positions[slot] = moved_pos
+				_preview_slot_map[moved_pos] = slot
+			_preview_count = maxi(0, last)
+			mm.visible_instance_count = _preview_count
+		return
+
+	var scale_val := clampf(float(cell.entropy) / float(maxi(1, _map.proto_count)), 0.2, 0.9)
+	var center := (Vector3(pos) + Vector3(0.5, 0.5, 0.5)) * tileset.cell_size
+	var xform := Transform3D(Basis.IDENTITY.scaled(Vector3.ONE * scale_val), center)
+	if _preview_slot_map.has(pos):
+		mm.set_instance_transform(int(_preview_slot_map[pos]), xform)
+		return
+
+	if _preview_count >= mm.instance_count:
+		var new_cap := maxi(64, mm.instance_count * 2)
+		var saved: Array[Transform3D] = []
+		saved.resize(_preview_count)
+		for i in _preview_count:
+			saved[i] = mm.get_instance_transform(i)
+		mm.instance_count = new_cap
+		for i in _preview_count:
+			mm.set_instance_transform(i, saved[i])
+		_preview_positions.resize(new_cap)
+
+	mm.set_instance_transform(_preview_count, xform)
+	_preview_positions[_preview_count] = pos
+	_preview_slot_map[pos] = _preview_count
+	_preview_count += 1
+	mm.visible_instance_count = _preview_count
 
 
 func _clear_live_preview_multimesh() -> void:
+	_preview_positions.clear()
+	_preview_slot_map.clear()
+	_preview_count = 0
 	if _live_preview_mm != null and is_instance_valid(_live_preview_mm):
 		_live_preview_mm.queue_free()
 		_live_preview_mm = null

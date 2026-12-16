@@ -4,11 +4,27 @@ extends RefCounted
 ## to avoid signed-bit overflow and eliminate array/dictionary allocations during propagation.
 
 const BITS_PER_WORD := 30
+static var _POP8 := PackedByteArray()
 
 var position: Vector3i
 var mask: PackedInt32Array
 var entropy: int = 0
 var collapsed_index: int = -1
+
+
+static func _get_pop8() -> PackedByteArray:
+	if _POP8.is_empty():
+		var lut := PackedByteArray()
+		lut.resize(256)
+		for i in 256:
+			var c := 0
+			var v := i
+			while v != 0:
+				c += v & 1
+				v >>= 1
+			lut[i] = c
+		_POP8 = lut
+	return _POP8
 
 
 func _init(pos: Vector3i, initial_mask: PackedInt32Array) -> void:
@@ -120,17 +136,18 @@ func get_possible_indices() -> PackedInt32Array:
 
 
 func _recount() -> void:
+	var pop := _POP8 if not _POP8.is_empty() else _get_pop8()
 	var total := 0
 	var single := -1
 	for w in mask.size():
 		var word := mask[w]
-		var base := w * BITS_PER_WORD
-		while word != 0:
-			var lsb := word & -word
-			total += 1
-			if total == 1:
-				single = base + _ctz30(lsb)
-			word &= word - 1
+		if word == 0:
+			continue
+		var bits := int(pop[word & 0xFF]) + int(pop[(word >> 8) & 0xFF]) \
+			+ int(pop[(word >> 16) & 0xFF]) + int(pop[(word >> 24) & 0x3F])
+		total += bits
+		if bits == 1 and total == 1:
+			single = w * BITS_PER_WORD + _ctz30(word)
 	entropy = total
 	collapsed_index = single if total == 1 else -1
 

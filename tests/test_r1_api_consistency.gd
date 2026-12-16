@@ -131,6 +131,7 @@ func test_hex_signals_and_collision_layers() -> void:
 
 
 func test_heightmap_and_wfc_and_clipmap_reactivity() -> void:
+	await wait_frames(1)
 	var hm_src := NoiseHeightmapSource.new()
 	var hm := HeightmapTerrain.new()
 	hm.mode = HeightmapTerrain.Mode.FINITE

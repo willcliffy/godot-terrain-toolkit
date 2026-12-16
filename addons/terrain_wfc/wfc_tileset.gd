@@ -41,6 +41,23 @@ const WfcAdjacencyBuilderScript := preload("wfc_adjacency_builder.gd")
 		cap_bottom_with_empty = value
 		emit_changed()
 
+@export_group("Adjacency")
+## Controls how `rebuild_from_modules()` builds face socket tags when called with default arguments.
+@export_enum("Manual Socket Tags", "Infer From Meshes") var adjacency_mode: int = 0:
+	set(value):
+		if adjacency_mode == value:
+			return
+		adjacency_mode = value
+		emit_changed()
+## Spatial boundary vertex-snapping tolerance when inferring sockets from module meshes.
+@export_range(0.001, 0.25, 0.001) var inference_tolerance: float = 0.01:
+	set(value):
+		value = maxf(value, 0.001)
+		if is_equal_approx(inference_tolerance, value):
+			return
+		inference_tolerance = value
+		emit_changed()
+
 @export_group("Editor Tools")
 ## Click in the Inspector to rebuild `prototypes` and adjacency rules from `modules`.
 @export var rebuild_adjacency: bool = false:
@@ -53,11 +70,14 @@ var _id_to_index: Dictionary = {}
 
 
 ## Compiles `modules` into `prototypes` using WfcAdjacencyBuilder.
-## When `infer_from_meshes` is true, automatically derives face socket signatures from module meshes first.
-func rebuild_from_modules(infer_from_meshes: bool = false, tolerance: float = 0.01) -> void:
-	if infer_from_meshes:
-		WfcAdjacencyBuilderScript.infer_face_signatures_from_meshes(modules, cell_size, tolerance)
-	prototypes = WfcAdjacencyBuilderScript.build_from_modules(modules)
+## When `infer_from_meshes` is omitted/null, follows `adjacency_mode`; compiles without mutating input `WfcModule` tags.
+func rebuild_from_modules(infer_from_meshes: Variant = null, tolerance: float = -1.0) -> void:
+	var infer := (adjacency_mode == 1) if infer_from_meshes == null else bool(infer_from_meshes)
+	var tol := inference_tolerance if tolerance < 0.0 else maxf(tolerance, 0.001)
+	var inferred := {}
+	if infer:
+		inferred = WfcAdjacencyBuilderScript.infer_face_signatures_from_meshes(modules, cell_size, tol)
+	prototypes = WfcAdjacencyBuilderScript.build_from_modules(modules, inferred)
 	ensure_indexed()
 	emit_changed()
 

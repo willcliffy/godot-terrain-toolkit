@@ -23,13 +23,26 @@ var proto_weights: PackedFloat32Array = PackedFloat32Array()
 var neighbor_masks: Array = []
 
 var _cells: Array = []
+var _cell_positions: Array[Vector3i] = []
+var _neighbor_idx := PackedInt32Array()
+var _prop_queue := PackedInt32Array()
+var _prop_stamp := PackedInt32Array()
+var _dirty_stamp := PackedInt32Array()
+var _dirty_counter: int = 0
+var _stamp_counter: int = 0
+var _allowed_scratch := PackedInt32Array()
+var _size_x: int = 1
+var _size_z: int = 1
+var _total_cells: int = 1
+
 var chunks: Array = []
 var current_chunk_index: int = 0
 var _chunk_prepared: bool = false
 var _chunk_retries: int = 0
 var _map_retries: int = 0
 var _max_map_retries: int = 6
-var _chunk_snapshot: Dictionary = {}
+var _chunk_snapshot_indices := PackedInt32Array()
+var _chunk_snapshot_masks: Array[PackedInt32Array] = []
 var _rng: RandomNumberGenerator = RandomNumberGenerator.new()
 
 var _role_masks: Dictionary = {}
@@ -44,7 +57,8 @@ func _init(
 	p_chunk_size: Vector3i,
 	p_chunk_overlap: int,
 	p_seed: int,
-	p_max_retries: int = 16
+	p_max_retries: int = 16,
+	p_max_map_retries: int = 6
 ) -> void:
 	tileset = p_tileset
 	size = Vector3i(maxi(1, p_size.x), maxi(1, p_size.y), maxi(1, p_size.z))
@@ -52,10 +66,47 @@ func _init(
 	chunk_overlap = maxi(0, p_chunk_overlap)
 	base_seed = p_seed
 	max_retries = maxi(0, p_max_retries)
+	_max_map_retries = maxi(0, p_max_map_retries)
+
+	_size_x = size.x
+	_size_z = size.z
+	_total_cells = size.x * size.y * size.z
 
 	_compile_tileset_tables()
+	_precompute_grid_topology()
 	chunks = build_chunks(size, chunk_size, chunk_overlap)
+	for ch in chunks:
+		ch.bind_map(size, proto_count)
 	_reset_map(base_seed)
+
+
+func _precompute_grid_topology() -> void:
+	_cell_positions.resize(_total_cells)
+	_neighbor_idx.resize(_total_cells * 6)
+	_prop_queue.resize(_total_cells * 2)
+	_prop_stamp.resize(_total_cells)
+	_prop_stamp.fill(0)
+	_dirty_stamp.resize(_total_cells)
+	_dirty_stamp.fill(0)
+	_dirty_counter = 0
+	_stamp_counter = 0
+	_allowed_scratch = CellScript.make_empty_mask(word_count)
+
+	var dirs := ChunkScript.DIR_VECTORS
+	for y in size.y:
+		var y_off := y * _size_z
+		for z in _size_z:
+			for x in _size_x:
+				var idx := x + _size_x * (z + y_off)
+				var pos := Vector3i(x, y, z)
+				_cell_positions[idx] = pos
+				var base := idx * 6
+				for d in 6:
+					var np := pos + dirs[d]
+					if in_bounds(np):
+						_neighbor_idx[base + d] = np.x + _size_x * (np.z + _size_z * np.y)
+					else:
+						_neighbor_idx[base + d] = -1
 
 
 func _compile_tileset_tables() -> void:
@@ -142,26 +193,26 @@ func get_initial_mask_for_y(y: int) -> PackedInt32Array:
 	return _role_masks[_role_key(is_bottom, is_top)]
 
 
+func cell_index(pos: Vector3i) -> int:
+	return pos.x + _size_x * (pos.z + _size_z * pos.y)
+
+
 func _reset_map(run_seed: int) -> void:
 	_rng.seed = run_seed
-	_cells.clear()
-	_cells.resize(size.x)
-	for x in size.x:
-		var col: Array = []
-		col.resize(size.y)
-		for y in size.y:
-			var row: Array = []
-			row.resize(size.z)
-			var init_mask := get_initial_mask_for_y(y)
-			for z in size.z:
-				row[z] = CellScript.new(Vector3i(x, y, z), init_mask)
-			col[y] = row
-		_cells[x] = col
+	_cells.resize(_total_cells)
+	for y in size.y:
+		var init_mask := get_initial_mask_for_y(y)
+		var y_off := y * _size_z
+		for z in _size_z:
+			for x in _size_x:
+				var idx := x + _size_x * (z + y_off)
+				_cells[idx] = CellScript.new(_cell_positions[idx], init_mask)
 
 	current_chunk_index = 0
 	_chunk_prepared = false
 	_chunk_retries = 0
-	_chunk_snapshot.clear()
+	_chunk_snapshot_indices = PackedInt32Array()
+	_chunk_snapshot_masks.clear()
 	finished = (proto_count == 0 or chunks.is_empty())
 	failed_cells = 0
 
@@ -177,7 +228,7 @@ func in_bounds(pos: Vector3i) -> bool:
 func get_cell(pos: Vector3i):
 	if not in_bounds(pos):
 		return null
-	return _cells[pos.x][pos.y][pos.z]
+	return _cells[pos.x + _size_x * (pos.z + _size_z * pos.y)]
 
 
 func reset_cell(pos: Vector3i) -> void:
@@ -198,163 +249,213 @@ func solve_all() -> bool:
 	return failed_cells == 0
 
 
+## Executes up to `steps` live collapse/propagation steps and returns deduplicated changed cell indices.
+func step_collapse_batch(steps: int) -> Array[int]:
+	_dirty_counter += 1
+	var dirty_id := _dirty_counter
+	var dirty_list: Array[int] = []
+	var empty_changes: Array[Vector3i] = []
+	for _s in steps:
+		if not _step_collapse_internal(false, empty_changes, dirty_id, dirty_list):
+			break
+	return dirty_list
+
+
 ## Performs one collapse + propagation step (or chunk transition).
 ## Returns an Array[Vector3i] of cell positions whose state changed during this step.
 func step_collapse() -> Array[Vector3i]:
-	return _step_collapse_internal(true)
-
-
-func _step_collapse_internal(track_changes: bool) -> Array[Vector3i]:
 	var changed: Array[Vector3i] = []
-	if finished or proto_count == 0:
-		finished = true
-		return changed
-
-	if current_chunk_index >= chunks.size():
-		finished = true
-		return changed
-
-	var chunk = chunks[current_chunk_index]
-	if not _chunk_prepared:
-		var prep_ok := _prepare_current_chunk(changed, track_changes)
-		if not prep_ok:
-			_handle_contradiction(changed, track_changes)
-			return changed
-		_chunk_prepared = true
-		return changed
-
-	var target: Vector3i = chunk.select_lowest_entropy(self, _rng)
-	if target.x == -1:
-		# Chunk complete; verify no contradictions exist in chunk before advancing.
-		if chunk.has_contradiction(self):
-			_handle_contradiction(changed, track_changes)
-			return changed
-		current_chunk_index += 1
-		_chunk_prepared = false
-		_chunk_retries = 0
-		_chunk_snapshot.clear()
-		if current_chunk_index >= chunks.size():
-			finished = true
-		return changed
-
-	var cell = get_cell(target)
-	var chosen: int = cell.collapse_weighted(proto_weights, _rng)
-	if chosen < 0:
-		_handle_contradiction(changed, track_changes)
-		return changed
-
-	if track_changes:
-		changed.append(target)
-	var seeds: Array[Vector3i] = [target]
-	var prop_ok: bool = chunk.propagate(seeds, self, changed, track_changes)
-	if not prop_ok:
-		_handle_contradiction(changed, track_changes)
+	_step_collapse_internal(true, changed)
 	return changed
 
 
-func _prepare_current_chunk(changed_out: Array[Vector3i], track_changes: bool) -> bool:
+func _mark_dirty(idx: int, changed_out: Array[Vector3i], track_changes: bool, dirty_id: int, dirty_list: Array[int]) -> void:
+	if dirty_id > 0:
+		if _dirty_stamp[idx] != dirty_id:
+			_dirty_stamp[idx] = dirty_id
+			dirty_list.append(idx)
+	elif track_changes:
+		changed_out.append(_cell_positions[idx])
+
+
+func _step_collapse_internal(
+	track_changes: bool,
+	changed: Array[Vector3i] = [],
+	dirty_id: int = 0,
+	dirty_list: Array[int] = []
+) -> bool:
+	if finished or proto_count == 0 or current_chunk_index >= chunks.size():
+		finished = true
+		return false
+
+	var chunk = chunks[current_chunk_index]
+	if not _chunk_prepared:
+		var prep_ok := _prepare_current_chunk(changed, track_changes, dirty_id, dirty_list)
+		if not prep_ok:
+			_handle_contradiction(changed, track_changes, dirty_id, dirty_list)
+			return true
+		_chunk_prepared = true
+		return true
+
+	var target_idx: int = chunk.select_lowest_entropy_index(self, _rng)
+	if target_idx < 0:
+		if chunk.has_contradiction(self):
+			_handle_contradiction(changed, track_changes, dirty_id, dirty_list)
+			return true
+		current_chunk_index += 1
+		_chunk_prepared = false
+		_chunk_retries = 0
+		_chunk_snapshot_indices = PackedInt32Array()
+		_chunk_snapshot_masks.clear()
+		if current_chunk_index >= chunks.size():
+			finished = true
+		return not finished
+
+	var cell = _cells[target_idx]
+	var chosen: int = cell.collapse_weighted(proto_weights, _rng)
+	if chosen < 0:
+		_handle_contradiction(changed, track_changes, dirty_id, dirty_list)
+		return true
+
+	_mark_dirty(target_idx, changed, track_changes, dirty_id, dirty_list)
+	var seeds: Array[int] = [target_idx]
+	var prop_ok: bool = chunk.propagate_indices(seeds, self, changed, track_changes, _dirty_stamp, dirty_id, dirty_list)
+	if not prop_ok:
+		_handle_contradiction(changed, track_changes, dirty_id, dirty_list)
+	return true
+
+
+func _prepare_current_chunk(
+	changed_out: Array[Vector3i],
+	track_changes: bool,
+	dirty_id: int = 0,
+	dirty_list: Array[int] = []
+) -> bool:
 	var chunk = chunks[current_chunk_index]
 	var ok := false
+	var chunk_indices: PackedInt32Array = chunk.get_cell_indices()
 	if current_chunk_index > 0:
-		var overlapping_set := {}
-		var neighbor_set := {}
+		var c_pos: Vector3i = chunk.position
+		var c_end: Vector3i = c_pos + chunk.size
 		for i in current_chunk_index:
 			var other = chunks[i]
-			for p in chunk.get_overlapping(other):
-				overlapping_set[p] = true
-			for np in chunk.get_neighbors(other, 1):
-				neighbor_set[np] = true
+			var o_pos: Vector3i = other.position
+			var o_end: Vector3i = o_pos + other.size
+			var sx := maxi(c_pos.x, o_pos.x)
+			var ex := mini(c_end.x, o_end.x)
+			if sx >= ex:
+				continue
+			var sy := maxi(c_pos.y, o_pos.y)
+			var ey := mini(c_end.y, o_end.y)
+			if sy >= ey:
+				continue
+			var sz := maxi(c_pos.z, o_pos.z)
+			var ez := mini(c_end.z, o_end.z)
+			if sz >= ez:
+				continue
+			for x in range(sx, ex):
+				for y in range(sy, ey):
+					var y_off := y * _size_z
+					var mask_y := get_initial_mask_for_y(y)
+					for z in range(sz, ez):
+						var idx := x + _size_x * (z + y_off)
+						_cells[idx].set_mask(mask_y)
+						_mark_dirty(idx, changed_out, track_changes, dirty_id, dirty_list)
 
-		for p in overlapping_set.keys():
-			reset_cell(p)
-			if track_changes:
-				changed_out.append(p)
-
-		# Initial AC-3 pass across chunk cells and collapsed neighbor borders.
-		var seeds: Array[Vector3i] = []
-		for np in neighbor_set.keys():
-			seeds.append(np)
-		for cp in chunk.get_all_cells():
-			seeds.append(cp)
-		ok = chunk.propagate(seeds, self, changed_out, track_changes)
+		var seeds: Array[int] = []
+		var seen_borders := {}
+		for idx in chunk_indices:
+			var base := idx * 6
+			for d in 6:
+				var nidx := _neighbor_idx[base + d]
+				if nidx >= 0 and chunk._in_chunk[nidx] == 0 and not seen_borders.has(nidx):
+					if _cells[nidx].entropy == 1:
+						seen_borders[nidx] = true
+						seeds.append(nidx)
+		for idx in chunk_indices:
+			seeds.append(idx)
+		ok = chunk.propagate_indices(seeds, self, changed_out, track_changes, _dirty_stamp, dirty_id, dirty_list)
 	else:
-		var all_cells: Array[Vector3i] = chunk.get_all_cells()
-		ok = chunk.propagate(all_cells, self, changed_out, track_changes)
+		var seeds: Array[int] = []
+		seeds.resize(chunk_indices.size())
+		for i in chunk_indices.size():
+			seeds[i] = chunk_indices[i]
+		ok = chunk.propagate_indices(seeds, self, changed_out, track_changes, _dirty_stamp, dirty_id, dirty_list)
 
 	if ok:
+		chunk.rebuild_buckets(_cells, proto_count)
 		_save_chunk_snapshot(chunk)
 	else:
-		_chunk_snapshot.clear()
+		_chunk_snapshot_indices = PackedInt32Array()
+		_chunk_snapshot_masks.clear()
 	return ok
 
 
 func _save_chunk_snapshot(chunk) -> void:
-	_chunk_snapshot.clear()
-	for pos in chunk.get_all_cells():
-		var cell = get_cell(pos)
-		if cell != null:
-			_chunk_snapshot[pos] = cell.mask.duplicate()
+	_chunk_snapshot_indices = chunk.get_cell_indices()
+	_chunk_snapshot_masks.resize(_chunk_snapshot_indices.size())
+	for i in _chunk_snapshot_indices.size():
+		_chunk_snapshot_masks[i] = _cells[_chunk_snapshot_indices[i]].mask.duplicate()
 
 
 func _restore_chunk_snapshot() -> void:
-	for pos in _chunk_snapshot.keys():
-		var cell = get_cell(pos)
-		if cell != null:
-			cell.set_mask(_chunk_snapshot[pos])
+	for i in _chunk_snapshot_indices.size():
+		_cells[_chunk_snapshot_indices[i]].set_mask(_chunk_snapshot_masks[i])
+	if current_chunk_index < chunks.size():
+		chunks[current_chunk_index].rebuild_buckets(_cells, proto_count)
 
 
-func _handle_contradiction(changed_out: Array[Vector3i], track_changes: bool) -> void:
+func _handle_contradiction(
+	changed_out: Array[Vector3i],
+	track_changes: bool,
+	dirty_id: int = 0,
+	dirty_list: Array[int] = []
+) -> void:
 	total_retries += 1
 	_chunk_retries += 1
-	if _chunk_retries <= max_retries and not _chunk_snapshot.is_empty():
+	if _chunk_retries <= max_retries and not _chunk_snapshot_indices.is_empty():
 		_restore_chunk_snapshot()
 		var retry_seed := _derive_seed(base_seed, current_chunk_index, _chunk_retries + _map_retries * 97)
 		_rng.seed = retry_seed
 		_chunk_prepared = true
-		if track_changes:
-			for pos in _chunk_snapshot.keys():
-				changed_out.append(pos)
+		for idx in _chunk_snapshot_indices:
+			_mark_dirty(idx, changed_out, track_changes, dirty_id, dirty_list)
 		return
 
 	_map_retries += 1
 	if _map_retries <= _max_map_retries:
 		var fallback_seed := _derive_seed(base_seed, -1, _map_retries * 7919)
 		_reset_map(fallback_seed)
-		if track_changes:
-			for x in size.x:
-				for y in size.y:
-					for z in size.z:
-						changed_out.append(Vector3i(x, y, z))
+		if dirty_id > 0:
+			for idx in _total_cells:
+				_mark_dirty(idx, changed_out, false, dirty_id, dirty_list)
+		elif track_changes:
+			for pos in _cell_positions:
+				changed_out.append(pos)
 		return
 
-	# Exhausted retries; mark finished with failed_cells recorded.
 	failed_cells = count_contradictions()
 	finished = true
 
 
 func count_contradictions() -> int:
 	var count := 0
-	for x in size.x:
-		for y in size.y:
-			for z in size.z:
-				var cell = _cells[x][y][z]
-				if cell.entropy != 1:
-					count += 1
+	for cell in _cells:
+		if cell.entropy != 1:
+			count += 1
 	return count
 
 
 func get_collapsed_count() -> int:
 	var count := 0
-	for x in size.x:
-		for y in size.y:
-			for z in size.z:
-				if _cells[x][y][z].entropy == 1:
-					count += 1
+	for cell in _cells:
+		if cell.entropy == 1:
+			count += 1
 	return count
 
 
 func get_total_cells() -> int:
-	return size.x * size.y * size.z
+	return _total_cells
 
 
 func _derive_seed(seed_val: int, chunk_idx: int, attempt: int) -> int:

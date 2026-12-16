@@ -87,35 +87,55 @@ func test_mesh_boundary_signature_matching() -> void:
 	ramp_mod.mesh = DemoTileset._mesh_sloped_ramp(mat)
 	ramp_mod.allow_rotations = true
 
+	earth_mod.pos_x = "manual_keep"
 	var mods: Array[WfcModule] = [air_mod, earth_mod, cliff_mod, ramp_mod]
-	WfcAdjacencyBuilder.infer_face_signatures_from_meshes(mods, Vector3(2.0, 2.0, 2.0), 0.02)
+	var tags_by_mod := WfcAdjacencyBuilder.infer_face_signatures_from_meshes(mods, Vector3(2.0, 2.0, 2.0), 0.02)
+
+	# Non-mutating guarantee: authored WfcModule tags stay untouched
+	assert_eq(earth_mod.pos_x, "manual_keep", "infer_face_signatures_from_meshes must not mutate input WfcModule")
+
+	var air_tags: PackedStringArray = tags_by_mod[air_mod]
+	var earth_tags: PackedStringArray = tags_by_mod[earth_mod]
+	var cliff_tags: PackedStringArray = tags_by_mod[cliff_mod]
 
 	# Air faces should be mesh_empty
-	assert_eq(air_mod.pos_x, "mesh_empty")
-	assert_eq(air_mod.pos_y, "mesh_empty")
+	assert_eq(air_tags[WfcAdjacencyBuilder.DIR_POS_X], "mesh_empty")
+	assert_eq(air_tags[WfcAdjacencyBuilder.DIR_POS_Y], "mesh_empty")
 
 	# Earth's 6 faces are full solid squares -> all match each other symmetrically
-	assert_ne(earth_mod.pos_x, "mesh_empty")
-	assert_eq(earth_mod.pos_x, earth_mod.neg_x)
-	assert_eq(earth_mod.pos_x, earth_mod.pos_z)
-	assert_true(WfcAdjacencyBuilder.sockets_match(earth_mod.pos_x, earth_mod.neg_x), "earth +X/-X match")
+	assert_ne(earth_tags[WfcAdjacencyBuilder.DIR_POS_X], "mesh_empty")
+	assert_eq(earth_tags[WfcAdjacencyBuilder.DIR_POS_X], earth_tags[WfcAdjacencyBuilder.DIR_NEG_X])
+	assert_eq(earth_tags[WfcAdjacencyBuilder.DIR_POS_X], earth_tags[WfcAdjacencyBuilder.DIR_POS_Z])
+	assert_true(
+		WfcAdjacencyBuilder.sockets_match(
+			earth_tags[WfcAdjacencyBuilder.DIR_POS_X],
+			earth_tags[WfcAdjacencyBuilder.DIR_NEG_X]
+		),
+		"earth +X/-X match"
+	)
 
 	# Cliff's -Z face is full solid square (same as earth), while +Z is empty/bottom edge (not solid square)
-	assert_eq(cliff_mod.neg_z, earth_mod.pos_z, "cliff back matches solid earth")
-	assert_ne(cliff_mod.pos_z, earth_mod.pos_z, "cliff front does not match solid earth")
+	assert_eq(cliff_tags[WfcAdjacencyBuilder.DIR_NEG_Z], earth_tags[WfcAdjacencyBuilder.DIR_POS_Z], "cliff back matches solid earth")
+	assert_ne(cliff_tags[WfcAdjacencyBuilder.DIR_POS_Z], earth_tags[WfcAdjacencyBuilder.DIR_POS_Z], "cliff front does not match solid earth")
 
 	# Cliff's +X and -X are asymmetric profiles -> must pair with each other via :a / :b, NOT self-match
 	assert_true(
-		WfcAdjacencyBuilder.sockets_match(cliff_mod.pos_x, cliff_mod.neg_x),
+		WfcAdjacencyBuilder.sockets_match(
+			cliff_tags[WfcAdjacencyBuilder.DIR_POS_X],
+			cliff_tags[WfcAdjacencyBuilder.DIR_NEG_X]
+		),
 		"cliff +X and -X must pair together"
 	)
 	assert_false(
-		WfcAdjacencyBuilder.sockets_match(cliff_mod.pos_x, cliff_mod.pos_x),
+		WfcAdjacencyBuilder.sockets_match(
+			cliff_tags[WfcAdjacencyBuilder.DIR_POS_X],
+			cliff_tags[WfcAdjacencyBuilder.DIR_POS_X]
+		),
 		"asymmetric cliff +X must not match +X"
 	)
 
 	# Build rotated prototypes and confirm cliff_r0 (+X) connects to cliff_r0 (-X) and NOT reversed cliff_r180 (-X)
-	var protos := WfcAdjacencyBuilder.build_from_modules(mods)
+	var protos := WfcAdjacencyBuilder.build_from_modules(mods, tags_by_mod)
 	var cliff_r0: WfcPrototype = null
 	var cliff_r180: WfcPrototype = null
 	for p in protos:
@@ -138,7 +158,7 @@ func test_mesh_boundary_signature_matching() -> void:
 		"cliff_r0 -Z allows earth (got %s, cliff_neg_z=%s, earth_pos_z=%s)" % [
 			str(cliff_r0.valid_neighbors[WfcAdjacencyBuilder.DIR_NEG_Z]),
 			cliff_r0.neg_z,
-			earth_mod.pos_z,
+			earth_tags[WfcAdjacencyBuilder.DIR_POS_Z],
 		]
 	)
 

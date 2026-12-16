@@ -61,7 +61,27 @@ Workload: `22` batches × `4096` unique `surface_height()` lattice queries (`90,
 
 ## R5: `terrain_wfc` (1D Grid + Entropy Buckets & `live_mode` MultiMesh Batching)
 
-*Pending execution of R5.*
+### Synchronous `solve_all()` (`tests/wfc/bench_wfc.gd`)
+Workload: `WfcDemoTileset` terrain + castle modules, deterministic fixed seeds (`validate_adjacency() == 0` verified per run).
+
+| Workload | Metric | Before (3D Arrays + Full-Scan + Dict Queue) | After (1D Grid + Entropy Buckets + Byte Popcount LUT) | Speedup / Delta |
+| :--- | :--- | :--- | :--- | :--- |
+| **`12x5x12` (`5` seeds)** | `median_ms` solve | `328.88 ms` | **`193.98 ms`** | **`-41.0%`** (`1.70x` faster) |
+| **`12x5x12` (`5` seeds)** | `mean_ms` solve | `333.34 ms` | **`199.23 ms`** | **`-40.2%`** (`1.67x` faster) |
+| **`20x6x20` (`3` seeds)** | `median_ms` solve | `1578.19 ms` | **`775.73 ms`** | **`-50.8%`** (`2.03x` faster) |
+| **`20x6x20` (`3` seeds)** | `mean_ms` solve | `1582.58 ms` | **`734.46 ms`** | **`-53.6%`** (`2.15x` faster) |
+
+### Incremental `live_mode` (`tests/wfc/bench_wfc.gd::bench_live_mode`)
+Workload: `20x6x20` grid, `chunk_size = (7, 6, 7)`, `steps_per_frame = 60`, `show_uncollapsed_preview = true`.
+
+| Metric | Before (Per-Cell `MeshInstance3D` + Full-Grid Preview Scan) | After (`MultiMeshInstance3D` Batches + Incremental Preview) | Delta / Speedup |
+| :--- | :--- | :--- | :--- |
+| **`median_ms` frame time** | `27.61 ms` | **`9.85 ms`** | **`-64.3%`** (`2.80x` faster) |
+| **`p95_ms` frame time** | `51.00 ms` | **`25.20 ms`** | **`-50.6%`** (`2.02x` faster) |
+| **`max_ms` peak frame** | `74.06 ms` | **`46.96 ms`** | **`-36.6%`** (`1.58x` lower peak) |
+| **`mean_ms` frame time** | `31.36 ms` | **`12.50 ms`** | **`-60.1%`** (`2.51x` faster) |
+| **Total completion `wall_ms`** | `1567.87 ms` | **`774.94 ms`** | **`-50.6%`** (`2.02x` faster) |
+| **Visual child nodes** | `730` individual nodes | **`19`** `MultiMeshInstance3D` batches | **`-97.4%`** (`O(unique_meshes)`) |
 
 ---
 

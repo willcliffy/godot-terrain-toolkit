@@ -17,10 +17,64 @@ const DIR_VECTORS: Array[Vector3i] = [
 var position: Vector3i
 var size: Vector3i
 
+var _cell_indices := PackedInt32Array()
+var _in_chunk := PackedByteArray()
+var _bound_map_size := Vector3i(-1, -1, -1)
+var _buckets: Array = []
+var _min_bucket_entropy: int = 2
+
 
 func _init(pos: Vector3i, chunk_size: Vector3i) -> void:
 	position = pos
 	size = chunk_size
+
+
+func bind_map(map_size: Vector3i, proto_count: int) -> void:
+	if _bound_map_size != map_size:
+		_bound_map_size = map_size
+		var sx := map_size.x
+		var sz := map_size.z
+		var total := sx * map_size.y * sz
+		_in_chunk.resize(total)
+		_in_chunk.fill(0)
+		var end := position + size
+		var count := maxi(0, size.x) * maxi(0, size.y) * maxi(0, size.z)
+		_cell_indices.resize(count)
+		var k := 0
+		for x in range(position.x, end.x):
+			for y in range(position.y, end.y):
+				var y_off := y * sz
+				for z in range(position.z, end.z):
+					var idx := x + sx * (z + y_off)
+					_cell_indices[k] = idx
+					_in_chunk[idx] = 1
+					k += 1
+	_init_buckets(proto_count)
+
+
+func _init_buckets(proto_count: int) -> void:
+	var n := maxi(2, proto_count + 1)
+	if _buckets.size() != n:
+		_buckets.resize(n)
+	for e in n:
+		_buckets[e] = [] as Array[int]
+	_min_bucket_entropy = 2
+
+
+func rebuild_buckets(cells: Array, proto_count: int) -> void:
+	_init_buckets(proto_count)
+	var min_e := proto_count + 1
+	for idx in _cell_indices:
+		var e: int = cells[idx].entropy
+		if e >= 2:
+			(_buckets[e] as Array).append(idx)
+			if e < min_e:
+				min_e = e
+	_min_bucket_entropy = mini(min_e, proto_count)
+
+
+func get_cell_indices() -> PackedInt32Array:
+	return _cell_indices
 
 
 func contains(pos: Vector3i) -> bool:
@@ -93,6 +147,12 @@ func get_cell_neighbors(cell_pos: Vector3i, n: int = 1) -> Array[Vector3i]:
 
 
 func select_lowest_entropy(map_ref, rng: RandomNumberGenerator) -> Vector3i:
+	if _bound_map_size == map_ref.size and not _buckets.is_empty():
+		var idx := select_lowest_entropy_index(map_ref, rng)
+		if idx < 0:
+			return Vector3i(-1, -1, -1)
+		return map_ref._cell_positions[idx]
+
 	var best_entropy := 0x7FFFFFFF
 	var candidates: Array[Vector3i] = []
 	var end := position + size
@@ -121,7 +181,36 @@ func select_lowest_entropy(map_ref, rng: RandomNumberGenerator) -> Vector3i:
 	return candidates[rng.randi_range(0, candidates.size() - 1)]
 
 
+func select_lowest_entropy_index(map_ref, rng: RandomNumberGenerator) -> int:
+	var cells: Array = map_ref._cells
+	var max_e := _buckets.size() - 1
+	var e := maxi(2, _min_bucket_entropy)
+	while e <= max_e:
+		var bucket: Array = _buckets[e]
+		if not bucket.is_empty():
+			var alive: Array[int] = []
+			for idx: int in bucket:
+				if cells[idx].entropy == e:
+					alive.append(idx)
+			bucket.clear()
+			if not alive.is_empty():
+				_buckets[e] = alive
+				_min_bucket_entropy = e
+				if alive.size() == 1:
+					return alive[0]
+				return alive[rng.randi_range(0, alive.size() - 1)]
+		e += 1
+	_min_bucket_entropy = max_e + 1
+	return -1
+
+
 func has_contradiction(map_ref) -> bool:
+	if _bound_map_size == map_ref.size:
+		var cells: Array = map_ref._cells
+		for idx in _cell_indices:
+			if cells[idx].entropy == 0:
+				return true
+		return false
 	var end := position + size
 	for x in range(position.x, end.x):
 		for y in range(position.y, end.y):
@@ -134,68 +223,116 @@ func has_contradiction(map_ref) -> bool:
 
 ## Iterative AC-3 propagation inside this chunk from `seed_positions`.
 ## Returns `true` if consistent, `false` if any cell hit 0 possibilities (contradiction).
-## Note: `seed_positions` may include collapsed border cells outside the chunk; targets are
-## restricted to cells inside `self`.
 func propagate(
 	seed_positions: Array[Vector3i],
 	map_ref,
 	changed_out: Array[Vector3i],
 	track_changes: bool = true
 ) -> bool:
-	var queue: Array[Vector3i] = []
-	var in_queue := {}
+	var seeds_idx: Array[int] = []
+	seeds_idx.resize(seed_positions.size())
+	var k := 0
 	for p in seed_positions:
-		if map_ref.in_bounds(p) and not in_queue.has(p):
-			queue.append(p)
-			in_queue[p] = true
+		if map_ref.in_bounds(p):
+			seeds_idx[k] = map_ref.cell_index(p)
+			k += 1
+	seeds_idx.resize(k)
+	return propagate_indices(seeds_idx, map_ref, changed_out, track_changes)
 
+
+func propagate_indices(
+	seed_indices: Array[int],
+	map_ref,
+	changed_out: Array[Vector3i],
+	track_changes: bool = true,
+	dirty_stamp: PackedInt32Array = PackedInt32Array(),
+	dirty_id: int = 0,
+	dirty_list: Array[int] = []
+) -> bool:
+	if _bound_map_size != map_ref.size:
+		bind_map(map_ref.size, map_ref.proto_count)
+
+	map_ref._stamp_counter += 1
+	var stamp: int = map_ref._stamp_counter
+	var prop_queue: PackedInt32Array = map_ref._prop_queue
+	var prop_stamp: PackedInt32Array = map_ref._prop_stamp
+	var q_len := 0
+	for idx in seed_indices:
+		if idx >= 0 and prop_stamp[idx] != stamp:
+			prop_stamp[idx] = stamp
+			if q_len >= prop_queue.size():
+				prop_queue.resize(maxi(16, prop_queue.size() * 2))
+			prop_queue[q_len] = idx
+			q_len += 1
+
+	var cells: Array = map_ref._cells
+	var positions: Array[Vector3i] = map_ref._cell_positions
+	var neighbor_idx: PackedInt32Array = map_ref._neighbor_idx
 	var word_count: int = map_ref.word_count
 	var neighbor_masks: Array = map_ref.neighbor_masks
-	var allowed := CellScript.make_empty_mask(word_count)
+	var allowed: PackedInt32Array = map_ref._allowed_scratch
+	var use_buckets := not _buckets.is_empty()
+	var use_dirty := dirty_id > 0 and not dirty_stamp.is_empty()
+	var max_bucket := _buckets.size() - 1
 	var head := 0
 
-	while head < queue.size():
-		var pos := queue[head]
+	while head < q_len:
+		var idx := prop_queue[head]
 		head += 1
-		in_queue.erase(pos)
+		prop_stamp[idx] = 0
 
-		var cell = map_ref.get_cell(pos)
-		if cell == null:
-			continue
-		if cell.entropy == 0:
+		var cell = cells[idx]
+		var c_ent: int = cell.entropy
+		if c_ent == 0:
 			return false
 
-		for d_idx in 6:
-			var npos := pos + DIR_VECTORS[d_idx]
-			if not contains(npos):
-				continue
-			var ncell = map_ref.get_cell(npos)
-			if ncell == null:
-				continue
-			if ncell.entropy == 0:
-				return false
-
-			if cell.entropy == 1:
-				var single_mask: PackedInt32Array = neighbor_masks[cell.collapsed_index][d_idx]
-				var res: int = ncell.intersect_mask(single_mask)
+		var base_n := idx * 6
+		if c_ent == 1:
+			var single_dirs: Array = neighbor_masks[cell.collapsed_index]
+			for d_idx in 6:
+				var nidx := neighbor_idx[base_n + d_idx]
+				if nidx < 0 or _in_chunk[nidx] == 0:
+					continue
+				var ncell = cells[nidx]
+				if ncell.entropy == 0:
+					return false
+				var res: int = ncell.intersect_mask(single_dirs[d_idx])
 				if res == -1:
 					return false
 				if res == 1:
-					if track_changes:
-						changed_out.append(npos)
-					if not in_queue.has(npos):
-						queue.append(npos)
-						in_queue[npos] = true
-			else:
+					var ne: int = ncell.entropy
+					if use_buckets and ne >= 2 and ne <= max_bucket:
+						(_buckets[ne] as Array).append(nidx)
+						if ne < _min_bucket_entropy:
+							_min_bucket_entropy = ne
+					if use_dirty and dirty_stamp[nidx] != dirty_id:
+						dirty_stamp[nidx] = dirty_id
+						dirty_list.append(nidx)
+					elif track_changes:
+						changed_out.append(positions[nidx])
+					if prop_stamp[nidx] != stamp:
+						prop_stamp[nidx] = stamp
+						if q_len >= prop_queue.size():
+							prop_queue.resize(maxi(16, prop_queue.size() * 2))
+						prop_queue[q_len] = nidx
+						q_len += 1
+		else:
+			var cmask: PackedInt32Array = cell.mask
+			for d_idx in 6:
+				var nidx := neighbor_idx[base_n + d_idx]
+				if nidx < 0 or _in_chunk[nidx] == 0:
+					continue
+				var ncell = cells[nidx]
+				if ncell.entropy == 0:
+					return false
+
 				allowed.fill(0)
-				var cmask: PackedInt32Array = cell.mask
 				for w in word_count:
 					var word := cmask[w]
 					var base := w * CellScript.BITS_PER_WORD
 					while word != 0:
 						var lsb := word & -word
-						var bit := CellScript._ctz30(lsb)
-						var pidx := base + bit
+						var pidx := base + CellScript._ctz30(lsb)
 						var p_neigh: PackedInt32Array = neighbor_masks[pidx][d_idx]
 						for mw in word_count:
 							allowed[mw] |= p_neigh[mw]
@@ -205,10 +342,21 @@ func propagate(
 				if res == -1:
 					return false
 				if res == 1:
-					if track_changes:
-						changed_out.append(npos)
-					if not in_queue.has(npos):
-						queue.append(npos)
-						in_queue[npos] = true
+					var ne: int = ncell.entropy
+					if use_buckets and ne >= 2 and ne <= max_bucket:
+						(_buckets[ne] as Array).append(nidx)
+						if ne < _min_bucket_entropy:
+							_min_bucket_entropy = ne
+					if use_dirty and dirty_stamp[nidx] != dirty_id:
+						dirty_stamp[nidx] = dirty_id
+						dirty_list.append(nidx)
+					elif track_changes:
+						changed_out.append(positions[nidx])
+					if prop_stamp[nidx] != stamp:
+						prop_stamp[nidx] = stamp
+						if q_len >= prop_queue.size():
+							prop_queue.resize(maxi(16, prop_queue.size() * 2))
+						prop_queue[q_len] = nidx
+						q_len += 1
 
 	return true
