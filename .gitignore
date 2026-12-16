@@ -1,0 +1,14 @@
+# Godot 4+ specific ignores
+.godot/
+/android/
+*.tmp
+*.log
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.swp
+
+# Local engine / temp test directories
+engine/
+tmp_isolation_*/
