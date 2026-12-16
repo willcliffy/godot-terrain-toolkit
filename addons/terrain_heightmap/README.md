@@ -13,9 +13,9 @@ Pure-GDScript CPU heightmap terrain plugin for **Godot 4.7.2**, supporting both 
   - `NoiseHeightmapSource`: `FastNoiseLite` / `Noise` heightfields with `amplitude`, `base_height`, and deep-copied thread-safe `snapshot()`.
   - `ImageHeightmapSource`: `Texture2D` / `Image` heightfields with bilinear interpolation, `CLAMP` vs `REPEAT` wrapping, `terrain_size`, `max_height`, `base_height`, and main-thread `FORMAT_RF` `Image` snapshots safe for worker threads.
 - **Dual Modes (`HeightmapTerrain`):**
-  - `FINITE`: Single configurable-resolution `ArrayMesh` + `HeightMapShape3D` (1 sample per world unit, scaled for fractional sizes) or `ConcavePolygonShape3D` trimesh collision.
-  - `STREAMED`: Multi-viewer chunked LOD around `viewers` or active `Camera3D` on `WorkerThreadPool`, with `load_radius` / `unload_radius` hysteresis, distant chunk unloading, and downward border **edge skirts** to hide LOD T-junction cracks.
-- **World-Space Slope Shader (`heightmap_slope.gdshader`):** Blends valley meadow, upland grass, steep rock cliffs, and high-altitude snow caps by world-space normal and elevation.
+  - `FINITE`: Single configurable-resolution `ArrayMesh` honoring non-zero `source.get_bounds_rect()` offsets + `HeightMapShape3D` or `ConcavePolygonShape3D` trimesh collision.
+  - `STREAMED`: `WorkerThreadPool` chunked LOD around `viewer` (+ extra viewers via `add_viewer()`, or active `Camera3D`) with `load_radius` / `unload_radius` hysteresis, live collision-only toggling without rebuilding visuals, and downward border **edge skirts**.
+- **World-Space Slope Shader (`heightmap_slope.gdshader`):** Optional built-in `use_default_slope_material` toggle blending valley meadow, upland grass, steep rock cliffs, and snow caps by world-space normal and elevation.
 - **Headless-Safe:** Mesh arrays, `HeightMapShape3D`, and `ConcavePolygonShape3D` collision build cleanly in `--headless` Godot.
 
 ## Quickstart
@@ -38,7 +38,7 @@ terrain.chunk_size = 48.0
 terrain.load_radius = 192.0
 terrain.unload_radius = 256.0
 terrain.skirt_depth = 4.0
-terrain.add_viewer(player_node)
+terrain.viewer = player_node
 add_child(terrain)
 ```
 
@@ -64,24 +64,26 @@ add_child(terrain)
 | Property | Default | Description |
 | :--- | :--- | :--- |
 | `source` | `null` | `HeightmapSource` (`NoiseHeightmapSource` or `ImageHeightmapSource`). |
-| `mode` | `STREAMED` | `FINITE` (single mesh) or `STREAMED` (chunked LOD). |
-| `material` | `null` | Material override applied to generated `MeshInstance3D` nodes. |
+| `mode` | `STREAMED` | `FINITE` (single mesh) or `STREAMED` (chunked LOD); Inspector hides irrelevant mode group via `_validate_property()`. |
+| `material` / `use_default_slope_material` | `null` / `false` | Custom `Material` override, or built-in `heightmap_slope.gdshader` preset when `material` is `null`. |
 | `uv_scale` | `Vector2(1, 1)` | UV multiplier across `terrain_size` (`FINITE`) or per chunk (`STREAMED`). |
 | `terrain_size` | `Vector2(100, 100)` | World XZ footprint in `FINITE` mode when `use_source_bounds` is false/unbounded. |
-| `use_source_bounds` | `true` | Adopt `source.get_bounds_rect().size` in `FINITE` mode when available. |
+| `use_source_bounds` | `true` | Adopt `source.get_bounds_rect()` (both size and non-zero position) in `FINITE` mode when available. |
 | `mesh_resolution` | `Vector2i(65, 65)` | Vertex grid dimensions `(W, H)` in `FINITE` mode. |
 | `finite_collision_type` | `HEIGHTMAP_SHAPE` | `HEIGHTMAP_SHAPE` or `TRIMESH` (`ConcavePolygonShape3D`) in `FINITE` mode. |
-| `viewers` | `[]` | `Node3D` viewers for `STREAMED` mode (falls back to active `Camera3D` / origin). |
+| `viewer` | `null` | Primary `Node3D` for `STREAMED` mode (falls back to active `Camera3D`; extra viewers via `add_viewer()`). |
 | `chunk_size` | `48.0` | Square world size per streamed chunk. |
 | `load_radius` / `unload_radius` | `192.0` / `256.0` | Streaming load and hysteresis unload radii around viewers. |
 | `max_subdivisions` / `min_subdivisions` | `32` / `4` | Edge subdivisions between `lod_start_radius` and `lod_end_radius`. |
 | `skirt_depth` | `4.0` | Downward chunk border skirt depth in world units (`0` disables skirts). |
-| `generate_collision` | `true` | Enables `StaticBody3D` collision generation. |
+| `generate_collision` | `true` | Enables `StaticBody3D` collision generation (toggles without rebuilding visual meshes). |
 | `collision_radius` | `160.0` | Max distance from viewers for streamed trimesh collision (`< 0` = all chunks). |
+| `collision_layer` / `collision_mask` | `1` / `1` | Physics layers applied to generated `StaticBody3D` terrain colliders. |
+| `preview_in_editor` / `auto_regenerate` / `regenerate_trigger` | `true` / `false` / `false` | `@tool` editor preview and resource-change rebuild controls. |
 
 ## Public API Overview
 
-- **Signals:** `chunk_loaded(key: Vector2i)`, `chunk_unloaded(key: Vector2i)`, `terrain_regenerated()`.
+- **Signals:** `regenerated()`, `chunk_loaded(key: Vector2i)`, `chunk_lod_changed(key: Vector2i, subdivisions: int)`, `chunk_unloaded(key: Vector2i)`.
 - **Methods (`HeightmapTerrain`):**
   - `surface_height(x: float, z: float) -> float`
   - `surface_normal(x: float, z: float, step: float = 0.5) -> Vector3`

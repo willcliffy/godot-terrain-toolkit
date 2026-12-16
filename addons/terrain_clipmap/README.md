@@ -11,8 +11,8 @@ Procedural nested-ring GPU geometry clipmap terrain for **Godot 4.7.2**, with wo
 
 - **100% Procedural Geometry Clipmap:** Generates nested LOD rings (`ArrayMesh`, one surface per ring) with conformal 3-triangle inner-border stitching — zero `.obj` binary dependencies and zero T-junction cracks.
 - **World-Locked Snapping:** Quantizes the clipmap origin to integer multiples of the coarsest ring step (`base_cell_size * 2^(ring_count - 1)`), eliminating vertex swimming across every LOD ring when the camera moves.
-- **Godot 4.7.2 Spatial Shader (`clipmap.gdshader`):** Displaces `VERTEX.y` from world-space coordinates, computes crisp central-difference normals in `fragment()`, blends valley grass, alpine scree, stratified rock cliffs, and snow caps by elevation and slope, and includes a toggleable `debug_lod_rings` overlay with `fwidth`-antialiased grid lines.
-- **CPU / GPU Parity & Headless Collision:** `surface_height(x, z)` reproduces the shader's exact UV wrapping and texel-center bilinear filtering on the CPU, driving a rolling local `HeightMapShape3D` `StaticBody3D` around the active viewer even in `--headless` mode.
+- **Godot 4.7.2 Spatial Shader (`clipmap.gdshader`):** Displaces `VERTEX.y` from `MODEL_MATRIX` world coordinates using `filter_linear_mipmap` heightmap sampling, computes crisp central-difference normals in `fragment()`, blends valley grass, alpine scree, stratified rock cliffs, and snow caps by elevation and slope, and includes a toggleable `debug_lod_rings` overlay with `fwidth`-antialiased grid lines.
+- **CPU / GPU Parity & Headless Collision:** `surface_height(x, z)` reproduces the shader's exact UV wrapping and texel-center bilinear filtering on the CPU, driving a rolling local `HeightMapShape3D` `StaticBody3D` around the active viewer even in `--headless` mode. Non-identity rotation or non-uniform scale triggers an Inspector configuration warning.
 
 ## Quickstart
 
@@ -56,13 +56,15 @@ add_child(terrain)
 | `settings` | `null` | `ClipmapSettings` resource controlling rings, heightmap, shading, and collision. |
 | `viewer` | `null` | `Node3D` to track (falls back to the active `Camera3D` at runtime when `null`). |
 | `material_override` | `null` | Optional custom `ShaderMaterial` (uses built-in `clipmap.gdshader` when `null`). |
+| `generate_collision` | `true` | Enables rolling `HeightMapShape3D` physics collision around the viewer. |
 | `collision_layer` / `collision_mask` | `1` / `1` | Physics layers applied to the rolling `StaticBody3D`. |
 | `auto_update` | `true` | Automatically snaps clipmap position and updates rolling collision each frame. |
+| `preview_in_editor` / `auto_regenerate` / `regenerate_trigger` | `true` / `true` / `false` | `@tool` editor preview and `ClipmapSettings` reactivity controls. |
 
 ### `ClipmapSettings` (`Resource`)
 | Property | Default | Description |
 | :--- | :--- | :--- |
-| `grid_resolution` | `64` | Quads per ring side (sanitized to a multiple of 4, minimum `8`). |
+| `grid_resolution` | `64` | Quads per ring side (snapped in its setter to a multiple of 4, minimum `8`). |
 | `ring_count` | `5` | Number of nested LOD rings (`1` = inner dense grid only). |
 | `base_cell_size` | `1.0` | Vertex spacing in meters for the innermost ring. |
 | `heightmap` | `null` | Seamless `NoiseTexture2D` or `ImageTexture` (built-in fallback created if `null`). |
@@ -70,7 +72,6 @@ add_child(terrain)
 | `height_offset` | `0.0` | Vertical baseline offset in meters. |
 | `world_uv_scale` | `0.0025` | World-meters-to-UV multiplier (`world_xz * world_uv_scale`). |
 | `debug_lod_rings` | `false` | Tints each LOD ring and draws cell-spacing grid lines. |
-| `collision_enabled` | `true` | Enables rolling `HeightMapShape3D` physics collision around the viewer. |
 | `collision_radius_cells` | `32` | Half-extent of the local collision grid in cells (`2 * r + 1` samples wide). |
 | `collision_cell_size` | `1.0` | World spacing in meters between collision height samples. |
 

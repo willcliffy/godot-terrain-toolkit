@@ -18,7 +18,7 @@ Update this table as each refactor milestone finishes verification:
 | **R4** | Phase 2 | `terrain_hex`: async `WorkerThreadPool` chunk baking & bounded height memo | `done` | `--filter=hex` + `bench_run.gd '--' --filter=hex` |
 | **R5** | Phase 2 | `terrain_wfc`: 1D grid + entropy buckets, non-mutating mesh inference, live MultiMesh | `done` | `--filter=wfc` + `bench_run.gd '--' --filter=wfc` + WFC demo verification |
 | **R6** | Phase 3 | `terrain_heightmap` & `terrain_clipmap` inspector/shader polish | `done` | `--filter=heightmap` + `--filter=clipmap` + `test_clipmap_gpu.gd` |
-| **R7** | Phase 3 | Full regression QA, screenshot refresh, `docs/BENCHMARKS.md` & docs sync | `pending` | Full test suite + `bench_run.gd` + GPU tests + all 5 isolation checks |
+| **R7** | Phase 3 | Full regression QA, screenshot refresh, `docs/BENCHMARKS.md` & docs sync | `done` | Full test suite + `bench_run.gd` + GPU tests + all 5 isolation checks |
 
 ---
 

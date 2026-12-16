@@ -1,5 +1,8 @@
 # Milestone 6 Code Review, Consistency Audit & Follow-Up Decisions
 
+> [!NOTE]
+> **Status (Resolved in `R1`–`R7`):** All cross-addon API standardizations, Phase 2 performance/threading/GPU upgrades, and Phase 3 polish items tracked from this review have been implemented and verified in [`REFACTOR_PLAN.md`](REFACTOR_PLAN.md), with before/after benchmark speedups recorded in [`BENCHMARKS.md`](BENCHMARKS.md). The historical pre-refactor M6 audit matrix below is kept for reference.
+
 This document captures the per-addon code review and cross-addon consistency pass across all five addons in `addons/terrain_*/`, lists every safe improvement already applied during M6, and records larger refactors and API design decisions for Cliff's review.
 
 ---

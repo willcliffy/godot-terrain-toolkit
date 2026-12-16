@@ -1,6 +1,6 @@
 # `terrain_wfc` — Pure-GDScript Chunked 3D Wave Function Collapse
 
-Self-contained Godot 4.7+ addon for deterministic, chunked 3D Wave Function Collapse (WFC) terrain and modular architecture generation. Includes a bitmask-accelerated AC-3 solver with overlapping chunk transitions, bounded contradiction retry/recovery, optional `WorkerThreadPool` async solving, live frame-by-frame collapse visualization, and a clean-room Godot-native `WfcAdjacencyBuilder`.
+Self-contained Godot 4.7+ addon for deterministic, chunked 3D Wave Function Collapse (WFC) terrain and modular architecture generation. Uses a flattened 1D cell grid with lazy min-entropy buckets, byte-popcount bitmask AC-3 propagation, overlapping chunk transitions, bounded contradiction retry/recovery, optional `WorkerThreadPool` async solving, incremental `MultiMeshInstance3D`-batched `live_mode`, and a clean-room Godot-native `WfcAdjacencyBuilder`.
 
 ![Terrain & Castle Overview](../../docs/screenshots/wfc/terrain_castle_overview.png)
 
@@ -31,10 +31,10 @@ Self-contained Godot 4.7+ addon for deterministic, chunked 3D Wave Function Coll
    - Matches **paired / directional** tags for asymmetric profiles (e.g. `"cliff_L"` <-> `"cliff_R"`, `"edge:a"` <-> `"edge:b"`, `"slope+"` <-> `"slope-"`).
    - Preserves optional `@k` vertical orientation tags on `pos_y` / `neg_y` across rotations.
 
-2. **Automatic Mesh-Boundary Matching Mode (`infer_face_signatures_from_meshes(modules, cell_size, tolerance)`):**
+2. **Automatic Mesh-Boundary Matching Mode (`infer_face_signatures_from_meshes(modules, cell_size, tolerance)` / `WfcTileset.adjacency_mode`):**
    - Extracts surface triangle vertices/edges lying on each of the 6 unit-cell faces (`±X`, `±Y`, `±Z`) of a module's `Mesh` or `PackedScene`.
    - Quantizes and canonicalizes boundary edge loops and face caps (removing interior triangulation diagonals).
-   - Auto-assigns mirror-paired horizontal tags (`:a` / `:b`) for asymmetric silhouettes and rotation-aware vertical tags (`mesh_y4_*@k`) for top/bottom faces.
+   - Non-mutating by default: returns `{WfcModule -> PackedStringArray(6)}` (used directly by `WfcTileset.rebuild_from_modules()` when `adjacency_mode == 1`) without overwriting manual socket fields on `WfcModule`. Use `WfcAdjacencyBuilder.bake_inferred_tags_to_modules()` when you want to write inferred tags back onto `WfcModule` assets.
 
 3. **JSON Import (`WfcTileset.load_from_json(json_text)`):**
    - Loads pre-baked `prototype_data.json` files compatible with the `posX`/`negX`/`posY`/`negY`/`posZ`/`negZ` + `valid_neighbours` + `constrain_to`/`constrain_from` schema.
@@ -46,11 +46,13 @@ Self-contained Godot 4.7+ addon for deterministic, chunked 3D Wave Function Coll
 - `chunk_size: Vector3i = Vector3i(6, 5, 6)` — Solver chunk dimensions.
 - `chunk_overlap: int = 2` — Overlapping cell band reset and re-propagated across chunk transitions.
 - `seed: int = 1042` — Deterministic RNG seed.
-- `max_retries: int = 16` — Bounded per-chunk retry attempts on contradiction (with automatic map-level fallback retry).
-- `live_mode: bool = false` / `steps_per_frame: int = 14` — Step-by-step live collapse visualization.
+- `max_retries: int = 16` / `max_map_retries: int = 6` — Bounded per-chunk retry attempts and full-map seed retries on contradiction.
+- `live_mode: bool = false` / `steps_per_frame: int = 14` — Step-by-step live collapse visualization using per-mesh `MultiMeshInstance3D` batches and incremental `LiveEntropyPreview`.
 - `use_worker_thread: bool = false` — Runs full synchronous solve off-thread via `WorkerThreadPool` when not in `live_mode` or headless.
-- `generate_collision: bool = true` — Builds per-chunk `StaticBody3D` + `ConcavePolygonShape3D` trimesh colliders.
-- Signals: `chunk_completed(chunk_index: int)`, `cells_changed(changes: Array)`, `generation_completed(success: bool)`.
+- `generate_collision: bool = true`, `collision_layer: int = 1`, `collision_mask: int = 1` — Per-chunk `StaticBody3D` / `ConcavePolygonShape3D` trimesh collider settings.
+- `preview_in_editor: bool = false`, `auto_regenerate: bool = false`, `regenerate_trigger: bool = false` — `@tool` editor preview and `tileset` reactivity controls.
+- `WfcTileset.adjacency_mode` (`"Manual Socket Tags"` / `"Infer From Meshes"`) & `inference_tolerance: float = 0.01` — Inspector selector for `rebuild_from_modules()`.
+- Signals: `regenerated()`, `chunk_completed(chunk_index: int)`, `cells_changed(changes: Array)`, `generation_completed(success: bool)`.
 
 ## Screenshots
 

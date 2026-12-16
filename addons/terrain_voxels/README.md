@@ -11,7 +11,10 @@ GPU-accelerated and CPU-fallback Marching Cubes voxel terrain streaming for **Go
 ## Features
 
 - **Dual Meshing Backends:** Batched `RenderingDevice` GLSL compute shader (`VoxelMarchingCubesGPU`) on Forward+ / Mobile renderers with automatic CPU fallback (`VoxelMarchingCubesCPU`) and headless support.
-- **Deterministic Multi-Viewer Streaming (`VoxelTerrain`):** Streams chunks in either `PLANAR` (horizontal disc + `chunk_y_min..chunk_y_max`) or `SPHERICAL` (3D ball with proven-bounds culling) around any number of `viewers` (or active `Camera3D`).
+- **Deterministic Streaming (`VoxelTerrain`):** Streams chunks in either `PLANAR` (horizontal disc + `chunk_y_min..chunk_y_max`) or `SPHERICAL` (3D ball with proven-bounds culling) around `viewer` (plus optional extra viewers via `add_viewer()` / `remove_viewer()`, or active `Camera3D` fallback).
+- **Dual-Bank GPU Pipelining & Throttled CPU Fallback:** Overlapping dual-bank `RenderingDevice` GPU compute batches (`gpu_batch_size`, `gpu_buffer_budget_mib`) plus frame-budgeted CPU uploads (`cpu_uploads_per_frame`) keep frame times smooth without drops.
+- **Density Sampling & Editor Workflow:** `@tool` preview (`preview_in_editor`, `auto_regenerate`, `regenerate_trigger`, `regenerate()`), `VoxelTerrain.sample_density(world_pos)` / `VoxelDensitySource.sample(pos)`.
+- **Planet LOD & Near Collision / Fog (`VoxelPlanet`):** `@abstract` `PlanetRepresentation` base with seamless `far` -> `mid` -> `near` transitions, optional near-planet collision forwarding (`generate_collision`, `collision_layer`, `collision_mask`), and atmosphere-synced surface fog (`fog_color`, `fog_density`, `fog_depth_end`).
 - **Pluggable Density Sources (`VoxelDensitySource`):**
   - `VoxelHeightmapDensity`: 2D noise heightfield (`h - y`) with vertical bounds culling.
   - `VoxelNoise3DDensity`: Full 3D noise with `ground_falloff` for caves, arches, and overhangs.
@@ -71,14 +74,19 @@ For multi-planet systems with floating origin (`DVec3`), disable `auto_update_lo
 | :--- | :--- | :--- |
 | `enabled` | `true` | Enables or disables streaming/generation on this node. |
 | `settings` | `null` | `VoxelTerrainSettings` resource defining density, chunk size, and streaming shape. |
-| `viewers` | `[]` | `Node3D` viewers to stream around (falls back to active `Camera3D` when empty). |
+| `viewer` | `null` | Primary `Node3D` to stream around (falls back to active `Camera3D`; extra viewers via `add_viewer()`). |
 | `render_meshes` | `true` | Build visible meshes (GPU compute when available, else CPU fallback). |
 | `generate_collision` | `true` | Build `StaticBody3D` / `ConcavePolygonShape3D` colliders around viewers. |
 | `collision_layer` / `collision_mask` | `1` / `1` | Physics layers applied to generated chunk bodies. |
 | `max_jobs` | `0` | Concurrent `WorkerThreadPool` jobs (`0` = CPU cores - 1). |
 | `gpu_batch_size` | `4` | Max chunks dispatched per GPU compute batch (`1..16`). |
-| `gpu_buffer_budget_mib` | `128` | VRAM storage buffer budget per terrain GPU mesher. |
+| `gpu_buffer_budget_mib` | `128` | VRAM storage buffer budget per terrain GPU mesher (dual-bank pipelined). |
 | `gpu_mesh_uploads_per_frame` | `2` | Max GPU-meshed chunks uploaded to scene nodes per frame. |
+| `cpu_uploads_per_frame` | `2` | Max CPU-meshed chunks and `ConcavePolygonShape3D` cooks uploaded per frame (`1..32`). |
+| `preview_in_editor` / `auto_regenerate` / `regenerate_trigger` | `true` / `false` / `false` | `@tool` editor preview and resource-reactivity controls. |
+
+- **Signals (`VoxelTerrain`):** `regenerated()`, `chunk_loaded(key: Vector3i, has_geometry: bool)`, `chunk_unloaded(key: Vector3i)`, `chunk_collision_ready(key: Vector3i, has_geometry: bool)`.
+- **Key Methods (`VoxelTerrain`):** `regenerate()`, `add_viewer(node)`, `remove_viewer(node)`, `sample_density(world_pos: Vector3) -> float`, `stop_streaming()`, `is_idle()`, `covered_radius(local_position)`.
 
 ### `VoxelTerrainSettings` (`Resource`)
 | Property | Default | Description |
@@ -95,8 +103,8 @@ For multi-planet systems with floating origin (`DVec3`), disable `auto_update_lo
 | `collision_stride` | `2` | Collision march stride (`1..8`, must divide `chunk_voxels`). |
 
 ### `VoxelPlanet` (`Node3D`) & `VoxelPlanetConfig` (`Resource`)
-- `VoxelPlanet`: `config`, `viewer`, `near_terrain_enabled`, `auto_update_lod`.
-- `VoxelPlanetConfig`: `seed`, `radius`, `surface_noise_frequency`, `surface_noise_octaves`, `surface_ridged`, `surface_amplitude`, `detail_noise_frequency`, `detail_noise_octaves`, `detail_amplitude`, `falloff`, palette colors (`color_low`, `color_mid`, `color_high`, `color_steep`, `color_peak`), atmosphere (`has_atmosphere`, `atmosphere_color`, `atmosphere_height`, `atmosphere_density`), `navigable_radius`, `tiers` (`Array[VoxelPlanetLodTier]`), `mid_grid`, `terrain_settings`, and GPU batching parameters.
+- `VoxelPlanet`: `@tool` node with `config`, `viewer`, `near_terrain_enabled`, `auto_update_lod`, `generate_collision`, `collision_layer`, `collision_mask`, `preview_in_editor`, `auto_regenerate`, `regenerate_trigger`; signals `regenerated()`, `tier_changed(tier)`, `mid_mesh_ready()`.
+- `VoxelPlanetConfig`: `seed`, `radius`, `surface_noise_frequency`, `surface_noise_octaves`, `surface_ridged`, `surface_amplitude`, `detail_noise_frequency`, `detail_noise_octaves`, `detail_amplitude`, `falloff`, palette colors (`color_low`, `color_mid`, `color_high`, `color_steep`, `color_peak`), atmosphere (`has_atmosphere`, `atmosphere_color`, `atmosphere_height`, `atmosphere_density` — synced to surface fog shaders), `navigable_radius`, `tiers` (`Array[VoxelPlanetLodTier]`), `mid_grid`, `terrain_settings`, and GPU batching parameters.
 
 ## Public API Overview
 

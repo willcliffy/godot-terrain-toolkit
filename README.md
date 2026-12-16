@@ -8,11 +8,11 @@ A collection of **five standalone, pure-GDScript terrain addons** for **Godot 4.
 
 | Addon | Main Node(s) | Rendering & Meshing | Collision | Streaming / LOD | Editor Preview | Best For |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| [**`terrain_voxels`**](addons/terrain_voxels/README.md) | `VoxelTerrain`, `VoxelPlanet` | GPU Marching Cubes (`RenderingDevice` compute) + CPU fallback | `ConcavePolygonShape3D` (strided chunks; headless server-safe) | Multi-viewer `PLANAR` / `SPHERICAL` chunks + 3-tier `VoxelPlanet` LOD (`far`/`mid`/`near`) | Runtime (see follow-ups) | Caves, overhangs, destructible/3D fields, full planets |
-| [**`terrain_hex`**](addons/terrain_hex/README.md) | `HexTerrain`, `HexFlattenZone3D`, `HexRoadPath3D`, `HexTreeSkipZone3D` | Procedural hex `ArrayMesh` (smooth slopes or stepped cliffs + MultiMesh trees) | `ConcavePolygonShape3D` on LOD 0 | Single-LOD or banded GBT macro-hex LOD + LRU parked-chunk cache | `@tool` preview + `regenerate_in_editor` | Stylized strategy/adventure maps, terraced cliffs, authored roads & pads |
-| [**`terrain_heightmap`**](addons/terrain_heightmap/README.md) | `HeightmapTerrain`, `NoiseHeightmapSource`, `ImageHeightmapSource` | Threaded CPU grid `ArrayMesh` with edge skirts + slope shader | `HeightMapShape3D` or trimesh (`FINITE`); distance-gated trimesh (`STREAMED`) | `FINITE` single mesh or `STREAMED` multi-viewer LOD with hysteresis | `@tool` preview + `regenerate_trigger` | Classic 2.5D heightfields, authored elevation images, low-end compatibility |
-| [**`terrain_clipmap`**](addons/terrain_clipmap/README.md) | `ClipmapTerrain`, `ClipmapSettings` | Procedural GPU nested LOD rings (`ArrayMesh`) + vertex-displacement shader | Rolling `HeightMapShape3D` around viewer (matching CPU `surface_height`) | World-locked quantized snapping around `viewer` / `Camera3D` | `@tool` live updates via `ClipmapSettings` | Vast open-world draw distances with constant vertex count |
-| [**`terrain_wfc`**](addons/terrain_wfc/README.md) | `WfcTerrain`, `WfcTileset`, `WfcModule`, `WfcAdjacencyBuilder` | `MultiMeshInstance3D` batched modular meshes/scenes (+ live collapse mode) | Per-chunk `ConcavePolygonShape3D` | Deterministic overlapping chunked 3D AC-3 WFC solver (`WorkerThreadPool` optional) | `@tool` + `regenerate_in_editor` | Procedural castles, cliffs, ruins, and modular 3D block worlds |
+| [**`terrain_voxels`**](addons/terrain_voxels/README.md) | `VoxelTerrain`, `VoxelPlanet` | GPU Marching Cubes (`RenderingDevice` dual-bank compute) + throttled CPU fallback | `ConcavePolygonShape3D` (strided chunks; near-planet collision) | `PLANAR` / `SPHERICAL` chunks around `viewer` + 3-tier `VoxelPlanet` LOD | `@tool` `preview_in_editor` + `regenerate_trigger` | Caves, overhangs, destructible/3D fields, full planets |
+| [**`terrain_hex`**](addons/terrain_hex/README.md) | `HexTerrain`, `HexZone3D`, `HexFlattenZone3D`, `HexRoadPath3D`, `HexTreeSkipZone3D` | `WorkerThreadPool` async baked hex `ArrayMesh` (smooth or stepped + MultiMesh trees) | `ConcavePolygonShape3D` on LOD 0 | Single-LOD or banded GBT macro-hex LOD around `viewer` + LRU cache | `@tool` `preview_in_editor` + `regenerate_trigger` | Stylized strategy/adventure maps, terraced cliffs, authored roads & pads |
+| [**`terrain_heightmap`**](addons/terrain_heightmap/README.md) | `HeightmapTerrain`, `NoiseHeightmapSource`, `ImageHeightmapSource` | Threaded CPU grid `ArrayMesh` with edge skirts + optional slope shader | `HeightMapShape3D` or trimesh (`FINITE`); distance-gated trimesh (`STREAMED`) | `FINITE` single mesh (honoring shifted bounds) or `STREAMED` LOD around `viewer` | `@tool` mode-filtered Inspector + `regenerate_trigger` | Classic 2.5D heightfields, authored elevation images, low-end compatibility |
+| [**`terrain_clipmap`**](addons/terrain_clipmap/README.md) | `ClipmapTerrain`, `ClipmapSettings` | Procedural GPU nested LOD rings (`ArrayMesh`) + mipmapped vertex-displacement shader | Rolling `HeightMapShape3D` around `viewer` (matching CPU `surface_height`) | World-locked quantized snapping around `viewer` / `Camera3D` | `@tool` live updates via `ClipmapSettings` | Vast open-world draw distances with constant vertex count |
+| [**`terrain_wfc`**](addons/terrain_wfc/README.md) | `WfcTerrain`, `WfcTileset`, `WfcModule`, `WfcAdjacencyBuilder` | `MultiMeshInstance3D` batched modular meshes/scenes (+ batched `live_mode`) | Per-chunk `ConcavePolygonShape3D` | Deterministic 1D-grid / entropy-bucketed 3D AC-3 WFC solver (`WorkerThreadPool` optional) | `@tool` + `regenerate_trigger` | Procedural castles, cliffs, ruins, and modular 3D block worlds |
 
 ---
 
@@ -77,10 +77,17 @@ Filter to a single suite or test:
 .\godot.ps1 --headless --path . --script res://tests/run.gd '--' --filter=wfc
 ```
 
-Run the windowed Vulkan GPU verification tests:
+Run the benchmark suite across all 5 addons:
+
+```powershell
+.\godot.ps1 --headless --path . --script res://tests/bench_run.gd
+```
+
+Run the windowed Vulkan GPU verification and compute benchmark scripts:
 
 ```powershell
 .\godot.ps1 --path . --script res://tests/voxels/windowed/test_voxel_gpu_compute.gd
+.\godot.ps1 --path . --script res://tests/voxels/windowed/bench_voxels_gpu.gd
 .\godot.ps1 --path . --script res://tests/clipmap/windowed/test_clipmap_gpu.gd
 ```
 
@@ -99,8 +106,9 @@ Verify that any addon remains 100% isolated and drop-in ready:
 ## Documentation & License
 
 - [`docs/architecture.md`](docs/architecture.md) — Toolkit architecture, addon isolation rules, and shared patterns.
-- [`docs/REVIEW_AND_FOLLOWUPS.md`](docs/REVIEW_AND_FOLLOWUPS.md) — Code review summary, consistency matrix, and follow-up design decisions.
+- [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) — Verified Phase 2 (`R3`–`R5`) speedup measurements and `R6`/`R7` baselines.
 - [`docs/REFACTOR_PLAN.md`](docs/REFACTOR_PLAN.md) — Post-M7 refactor plan (API/signal standardization, perf upgrades, and polish).
+- [`docs/REVIEW_AND_FOLLOWUPS.md`](docs/REVIEW_AND_FOLLOWUPS.md) — Pre-M6 code review summary, consistency analysis, and follow-up design context.
 - [`docs/PLAN.md`](docs/PLAN.md) — Initial M0–M7 milestone plan and completion tracker.
 - [`docs/DISCOVERY.md`](docs/DISCOVERY.md) — Source repository inventory and provenance record.
 - [`LICENSE`](LICENSE) — MIT License.

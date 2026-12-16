@@ -25,14 +25,18 @@ godot-terrain-toolkit/
 ├── tests/
 │   ├── run.gd               # Unified headless test runner (--filter= supported)
 │   ├── test_case.gd         # Base test fixture & assertion helpers
+│   ├── bench_run.gd         # Unified headless benchmark runner (--filter= / --out= JSON)
+│   ├── bench_case.gd        # Base benchmark timing & percentile summary helper
 │   ├── iso_probe.gd         # Addon isolation resource-loading probe
 │   ├── check_addon_isolation.ps1
 │   ├── screenshot_capture.gd
-│   └── <addon>/             # Per-addon unit suites + windowed GPU compute/clipmap tests
+│   └── <addon>/             # Per-addon unit suites, bench_*.gd, and windowed GPU tests
 ├── docs/
 │   ├── DISCOVERY.md         # Source repository inventory & provenance log
-│   ├── PLAN.md              # Milestone plan & status tracker
+│   ├── PLAN.md              # Initial M0–M7 milestone plan
 │   ├── REVIEW_AND_FOLLOWUPS.md
+│   ├── REFACTOR_PLAN.md     # Post-M7 R1–R7 refactor & benchmarking plan
+│   ├── BENCHMARKS.md        # Verified Phase 2 speedup measurements & baselines
 │   ├── architecture.md      # This file
 │   └── screenshots/         # Curated visual verification gallery (.gdignore'd by Godot)
 └── project.godot
@@ -54,23 +58,29 @@ Every addon under `addons/terrain_<name>/` is designed to be dropped independent
 
 ## 3. Subsystem Design Patterns
 
-### Thread-Safe Resource Snapshotting (`terrain_voxels`, `terrain_heightmap`)
-Background `WorkerThreadPool` tasks never read mutable main-thread `Resource` instances directly:
-- `VoxelDensitySource.snapshot()` and `HeightmapSource.snapshot()` produce immutable, deep-copied/prepared CPU data (`ImageHeightmapSource` converts and caches `FORMAT_RF` `PackedFloat32Array` heights on the main thread).
-- Main-thread parameter changes cannot race worker threads mid-build; stale worker outputs are dropped via monotonic generation/sequence counters (`_generation_id` + `_key_seq`).
+### Standardized Cross-Addon API Conventions (`R1`–`R6`)
+All five terrain nodes (`VoxelTerrain`, `VoxelPlanet`, `HexTerrain`, `HeightmapTerrain`, `ClipmapTerrain`, `WfcTerrain`) share:
+- **Viewer Tracking:** Single-player-first `@export var viewer: Node3D` with active `Camera3D` runtime fallback (`VoxelTerrain` and `HeightmapTerrain` retain `add_viewer()` / `remove_viewer()` for optional multi-viewer servers).
+- **Canonical Signals & Rebuild Entry:** Every terrain emits `regenerated` and provides `regenerate()`, `@tool` `preview_in_editor`, `auto_regenerate`, `regenerate_trigger`, and `_get_configuration_warnings()`.
+- **Unified Collision Exports:** `generate_collision`, `collision_layer`, and `collision_mask` apply consistently across all collision-generating addons.
 
-### Direct Buffer Meshing (`terrain_hex`, `terrain_heightmap`, `terrain_clipmap`, `terrain_voxels`)
+### Thread-Safe Resource Snapshotting (`terrain_voxels`, `terrain_heightmap`, `terrain_hex`)
+Background `WorkerThreadPool` tasks never read mutable main-thread `Resource` or `Node` instances directly:
+- `VoxelDensitySource.snapshot()`, `HeightmapSource.snapshot()`, and `HexTerrain`'s immutable bake snapshot (`hex_bake_worker.gd` + `HexZone3D` / `HexRoadPath3D` `create_bake_snapshot()`) produce isolated copies safe for worker threads, with monotonic generation/sequence cancellation counters and two-generation bounded memoization in `HexGeometry`.
+- Per-frame main-thread upload budgets (`cpu_uploads_per_frame`, `gpu_mesh_uploads_per_frame`, `uploads_per_frame`, `max_chunk_builds_per_frame`) prevent mesh and collider upload spikes during fast camera movement.
+
+### Direct Buffer Meshing & GPU Compute (`terrain_hex`, `terrain_heightmap`, `terrain_clipmap`, `terrain_voxels`)
 - **Direct `ArrayMesh` arrays:** Mesh generators construct `PackedVector3Array`, `PackedVector3Array` normals, `PackedColorArray` / `PackedVector2Array`, and `PackedInt32Array` buffers directly rather than allocating per-vertex `SurfaceTool` state machines in hot chunk loops.
 - **GPU Compute + CPU Parity:**
-  - `terrain_voxels` pairs a batched GLSL `RenderingDevice` compute pipeline (`VoxelMarchingCubesGPU`) with `VoxelMarchingCubesCPU` fallback and collision builds.
+  - `terrain_voxels` pairs a dual-bank pipelined GLSL `RenderingDevice` compute pipeline (`VoxelMarchingCubesGPU`, reusing persistent upload staging buffers) with `VoxelMarchingCubesCPU` fallback and strided `ConcavePolygonShape3D` collision builds.
   - `terrain_clipmap` replicates `clipmap.gdshader` UV wrapping and texel-center bilinear sampling verbatim in `ClipmapTerrain.surface_height()` to drive rolling `HeightMapShape3D` colliders without GPU readbacks.
 
 ### Self-Contained Clean-Room WFC (`terrain_wfc`)
-- Replaces external Blender script dependencies with `WfcAdjacencyBuilder`: supports both socket/face-tag rotation expansion (`0°`/`90°`/`180°`/`270°` Y rotations plus symmetric and paired directional tags) and automatic mesh-boundary triangle/edge signature inference (`Mesh` or `PackedScene`), plus JSON schema compatibility.
-- Uses bitmask-accelerated AC-3 propagation across overlapping chunks with deterministic post-prepare snapshot retries.
+- Replaces external Blender script dependencies with `WfcAdjacencyBuilder`: supports both socket/face-tag rotation expansion (`0°`/`90°`/`180°`/`270°` Y rotations plus symmetric and paired directional tags) and non-mutating mesh-boundary signature inference (`WfcTileset.adjacency_mode`), plus JSON schema compatibility.
+- Uses a 1D flattened `_cells` grid, lazy min-entropy bucket selection, byte-popcount AC-3 propagation, and incremental `MultiMeshInstance3D` batching for `live_mode`.
 
 ### Extension Seams Without Forking (`terrain_hex`)
-- `HexTerrain` delegates raw height shaping (`base_noise(w: Vector2)`) and vertex palette coloring (`cell_color(coord: Vector2i)`) through virtual hooks so custom worlds (such as `demos/hex/island_world.gd`) can wrap terrain generation without duplicating streaming or meshing code.
+- `HexTerrain` delegates raw height shaping (`base_noise(w: Vector2)`) and vertex palette coloring (`cell_color(coord: Vector2i)`) through virtual hooks so custom worlds (such as `demos/hex/island_world.gd`) can wrap terrain generation cleanly.
 
 ---
 
