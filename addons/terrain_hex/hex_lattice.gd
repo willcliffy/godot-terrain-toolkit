@@ -81,6 +81,11 @@ func _rebuild() -> void:
 	pass
 
 
+## Returns the half-width of the GBT partition stamp candidate box for the current `chunk_level`.
+func partition_ring() -> int:
+	return _ring
+
+
 # =====================================================================
 # Partition layer (HEX_TERRAIN_PLAN.md §1).
 # A chunk is the cells nearest (hex metric) to a level-n sublattice point.

@@ -12,7 +12,7 @@ func test_double_rebuild_coalesces_and_unloads_cleanly() -> void:
 	var terrain := HexTerrain.new()
 	terrain.max_chunk_builds_per_frame = 100000
 	scene_root.add_child(terrain)
-	terrain._ensure_noise()
+	terrain.ensure_noise()
 	await wait_frames(1)
 
 	var count_children := func() -> int:
@@ -22,11 +22,11 @@ func test_double_rebuild_coalesces_and_unloads_cleanly() -> void:
 				n += 1
 		return n
 
-	terrain._rebuild()
-	terrain._rebuild()
+	terrain.regenerate()
+	terrain.regenerate()
 	await wait_frames(2)
 
-	var tracked: int = terrain._chunks.size() + terrain._cache.size()
+	var tracked: int = terrain.active_chunk_count() + terrain.parked_chunk_count()
 	var children: int = count_children.call()
 	assert_gt(float(tracked), 0.0, "rebuild built nothing")
 	assert_eq(children, tracked, "orphan chunk nodes detected (children != tracked)")
@@ -37,7 +37,7 @@ func test_double_rebuild_coalesces_and_unloads_cleanly() -> void:
 	terrain.viewer = pivot
 	terrain.max_chunk_builds_per_frame = 0
 	terrain.cache_budget_mb = 0
-	terrain._reconcile()
+	terrain.reconcile_now()
 	await wait_frames(1)
 
 	var visible_left := 0

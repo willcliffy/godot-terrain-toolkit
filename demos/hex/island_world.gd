@@ -26,7 +26,7 @@ func cell_color(coord: Vector2i) -> Color:
 	if island_plan == null:
 		return super.cell_color(coord)
 	var world_xz := axial_to_world(coord.x, coord.y)
-	return island_plan.ground_color(world_xz, _level_t(level_at(coord)))
+	return island_plan.ground_color(world_xz, level_fraction(level_at(coord)))
 
 
 ## Biome-modulated deterministic tree density per cell.
@@ -40,7 +40,7 @@ func tree_transforms_for_chunk(center: Vector2i) -> Array[Transform3D]:
 		var roll := clampf((tree_noise.get_noise_2d(w.x, w.y) + 1.0) * 0.5, 0.0, 1.0)
 		if roll > island_plan.tree_density_at(w):
 			continue
-		if _is_tree_skipped(w) or _is_flattened(w):
+		if is_tree_skipped(w) or is_point_flattened(w):
 			continue
 		var h := _tree_hash(coord)
 		var jitter := Vector2(h.x - 0.5, h.y - 0.5) * hex_size

@@ -13,15 +13,15 @@ const POS_FAR := Vector2(0, -75)
 
 func _chunk_at(terrain: HexTerrain, p: Vector2) -> HexTerrainChunk:
 	var center: Vector2i = terrain.chunk_of(terrain.world_to_axial(p.x, p.y))
-	return terrain._chunks.get(Vector3i(center.x, center.y, 0))
+	return terrain.get_chunk_node(Vector3i(center.x, center.y, 0)) as HexTerrainChunk
 
 
 func _check_caches_fresh(terrain: HexTerrain, label: String) -> void:
 	var stale := 0
-	for key in terrain._chunks.keys():
+	for key in terrain.get_active_chunk_keys():
 		if key.z != 0:
 			continue
-		var chunk: HexTerrainChunk = terrain._chunks[key]
+		var chunk := terrain.get_chunk_node(key) as HexTerrainChunk
 		for coord in chunk.levels_cache:
 			if chunk.levels_cache[coord] != terrain.baked_level(coord):
 				stale += 1
@@ -42,8 +42,8 @@ func test_scoped_zone_edits_and_tree_skip() -> void:
 	terrain.tree_noise = tn
 	terrain.tree_density = 1.0
 	scene_root.add_child(terrain)
-	terrain._ensure_noise()
-	terrain._reconcile()
+	terrain.ensure_noise()
+	terrain.reconcile_now()
 	await wait_frames(1)
 
 	var nat_a: float = terrain.surface_height(POS_A.x, POS_A.y)

@@ -245,6 +245,16 @@ func _closest_offset(lp: Vector3) -> float:
 	return _last_offset
 
 
+## Returns the horizontal world-XZ distance from `world_xz` to the centerline of this road.
+func distance_to_road(world_xz: Vector2) -> float:
+	return _xz_distance(world_xz)
+
+
+## Returns true if a deferred road ribbon remesh is queued.
+func has_pending_remesh() -> bool:
+	return _remesh_queued
+
+
 func _refresh_if_dirty() -> void:
 	if _dirty:
 		_refresh_cache()
@@ -300,13 +310,13 @@ func _refresh_cache() -> void:
 	_profile_len = _flat_curve.get_baked_length()
 	if not follow_terrain or _terrain == null or _profile_len <= 0.0:
 		return
-	_terrain._ensure_noise()
+	_terrain.ensure_noise()
 	var n := maxi(int(ceil(_profile_len / profile_step)) + 1, 2)
 	_profile.resize(n)
 	for i in n:
 		var lp: Vector3 = _flat_curve.sample_baked(_profile_len * float(i) / float(n - 1))
 		var wp := to_global(lp)
-		_profile[i] = _terrain._noise_height_at(Vector2(wp.x, wp.z))
+		_profile[i] = _terrain.sample_base_height(Vector2(wp.x, wp.z))
 	for _pass in smoothing_passes:
 		var prev := _profile[0]
 		for i in range(1, n - 1):

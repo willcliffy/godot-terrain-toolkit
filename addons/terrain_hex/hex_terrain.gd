@@ -193,14 +193,6 @@ func _process(delta: float) -> void:
 		_marker.global_position = Vector3(fp.x, surface_height(fp.x, fp.y), fp.y)
 
 
-func _unhandled_input(event: InputEvent) -> void:
-	if Engine.is_editor_hint():
-		return
-	# T toggles smoothed/stepped at runtime; the setter re-bakes resident chunks.
-	if event is InputEventKey and event.pressed and not event.echo and event.keycode == KEY_T:
-		smooth = not smooth
-
-
 ## Dev aid: WASD-fly the viewer on the XZ plane.
 func _drive_focus(delta: float) -> void:
 	var dir := Vector3.ZERO
@@ -247,6 +239,49 @@ func _focus_world() -> Vector2:
 ## Queues a full rebuild of the load disc around the viewer.
 func regenerate() -> void:
 	_rebuild()
+
+
+## Returns the number of currently active (resident) chunks.
+func active_chunk_count() -> int:
+	return _chunks.size()
+
+
+## Returns the number of parked chunks held in the LRU retention cache.
+func parked_chunk_count() -> int:
+	return _cache.size()
+
+
+## Returns true once streaming has settled with no pending chunk builds around the viewer.
+func is_stream_settled() -> bool:
+	return _stream_settled
+
+
+## Returns true if a deferred rebuild or scoped zone flush is currently queued.
+func has_pending_rebuilds() -> bool:
+	return _rebuild_queued or _zone_flush_queued
+
+
+## Executes one immediate streaming reconciliation step around the current viewer.
+func reconcile_now() -> void:
+	_reconcile()
+
+
+## Returns true when world `(x, z)` falls inside any registered HexTreeSkipZone3D.
+func is_tree_skipped(world_xz: Vector2) -> bool:
+	return _is_tree_skipped(world_xz)
+
+
+## Returns the active chunk keys (`Vector3i(center_q, center_r, lod)`).
+func get_active_chunk_keys() -> Array[Vector3i]:
+	var out: Array[Vector3i] = []
+	for key: Vector3i in _chunks:
+		out.append(key)
+	return out
+
+
+## Returns the active `HexTerrainChunk` node for `key`, or `null` if not resident.
+func get_chunk_node(key: Vector3i) -> Node3D:
+	return _chunks.get(key)
 
 
 func _on_noise_resource_changed() -> void:

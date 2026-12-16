@@ -18,7 +18,7 @@ func _check_level(level: int) -> void:
 	terrain.chunk_level = level
 	var expected := int(pow(7, level))
 
-	var span: int = 5 * terrain._ring + 6
+	var span: int = 5 * terrain.partition_ring() + 6
 	var lo := -span
 	var hi := span
 

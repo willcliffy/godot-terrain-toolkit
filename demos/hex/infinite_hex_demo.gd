@@ -14,6 +14,12 @@ func _ready() -> void:
 	_update_hud()
 
 
+func _unhandled_input(event: InputEvent) -> void:
+	if event is InputEventKey and event.pressed and not event.echo and event.keycode == KEY_T:
+		terrain.smooth = not terrain.smooth
+		_update_hud()
+
+
 func _process(_delta: float) -> void:
 	_update_hud()
 
@@ -23,7 +29,7 @@ func _update_hud() -> void:
 		return
 	var mode := "Smooth" if terrain.smooth else "Stepped"
 	hud.set_status("Mode: %s (T to toggle) | Active Chunks: %d | Parked: %d" % [
-		mode, terrain._chunks.size(), terrain._cache.size()
+		mode, terrain.active_chunk_count(), terrain.parked_chunk_count()
 	])
 
 
@@ -35,16 +41,17 @@ func configure_capture(shot_name: String) -> void:
 	else:
 		terrain.smooth = true
 		camera.look_at_target(Vector3(-34.0, 48.0, 96.0), Vector3(12.0, 2.0, 2.0))
-	terrain._reconcile()
+	terrain.reconcile_now()
 
 
 func is_capture_ready() -> bool:
-	if not terrain._stream_settled or terrain._rebuild_queued or terrain._zone_flush_queued:
+	if not terrain.is_stream_settled() or terrain.has_pending_rebuilds():
 		return false
-	for ch in terrain._chunks.values():
+	for key in terrain.get_active_chunk_keys():
+		var ch := terrain.get_chunk_node(key)
 		if ch == null or not ch.is_inside_tree():
 			return false
 	var road := terrain.get_node_or_null("Road")
-	if road != null and road._remesh_queued:
+	if road != null and road.has_pending_remesh():
 		return false
 	return true

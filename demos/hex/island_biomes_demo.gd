@@ -17,6 +17,12 @@ func _ready() -> void:
 	_update_hud()
 
 
+func _unhandled_input(event: InputEvent) -> void:
+	if event is InputEventKey and event.pressed and not event.echo and event.keycode == KEY_T:
+		terrain.smooth = not terrain.smooth
+		_update_hud()
+
+
 func _process(_delta: float) -> void:
 	_update_hud()
 
@@ -28,7 +34,7 @@ func _update_hud() -> void:
 	var biome := terrain.island_plan.biome_name(cam_xz)
 	var mode := "Smooth" if terrain.smooth else "Stepped"
 	hud.set_status("Biome under camera: %s | Mode: %s (T to toggle) | Chunks: %d" % [
-		biome, mode, terrain._chunks.size()
+		biome, mode, terrain.active_chunk_count()
 	])
 
 
@@ -36,13 +42,14 @@ func configure_capture(_shot_name: String) -> void:
 	terrain.max_chunk_builds_per_frame = 100000
 	terrain.smooth = true
 	camera.look_at_target(Vector3(-75.0, 108.0, 265.0), Vector3(0.0, -4.0, 5.0))
-	terrain._reconcile()
+	terrain.reconcile_now()
 
 
 func is_capture_ready() -> bool:
-	if not terrain._stream_settled or terrain._rebuild_queued:
+	if not terrain.is_stream_settled() or terrain.has_pending_rebuilds():
 		return false
-	for ch in terrain._chunks.values():
+	for key in terrain.get_active_chunk_keys():
+		var ch := terrain.get_chunk_node(key)
 		if ch == null or not ch.is_inside_tree():
 			return false
 	return true

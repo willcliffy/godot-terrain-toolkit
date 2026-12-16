@@ -14,8 +14,8 @@ func test_streaming_collision_and_smooth_toggle() -> void:
 	terrain.max_chunk_builds_per_frame = 100000
 	terrain.lod_distances = PackedFloat32Array()
 	scene_root.add_child(terrain)
-	terrain._ensure_noise()
-	terrain._reconcile()
+	terrain.ensure_noise()
+	terrain.reconcile_now()
 	await wait_frames(1)
 
 	var chunk_nodes: Array = []
@@ -65,6 +65,6 @@ func test_streaming_collision_and_smooth_toggle() -> void:
 	terrain.viewer = pivot
 	terrain.max_chunk_builds_per_frame = 0
 	terrain.cache_budget_mb = 0
-	terrain._reconcile()
-	assert_eq(terrain._chunks.size(), 0, "unload should clear resident chunks")
-	assert_eq(terrain._cache.size(), 0, "cache_budget_mb=0 should not retain parked chunks")
+	terrain.reconcile_now()
+	assert_eq(terrain.active_chunk_count(), 0, "unload should clear resident chunks")
+	assert_eq(terrain.parked_chunk_count(), 0, "cache_budget_mb=0 should not retain parked chunks")

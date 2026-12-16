@@ -13,7 +13,7 @@ Update this table as each refactor milestone finishes verification:
 | Milestone | Phase | Scope | Status | Primary Verification |
 | :--- | :--- | :--- | :--- | :--- |
 | **R1** | Phase 1 | Cross-addon API, signals, `viewer`, collision, `@tool` & resource reactivity | `done` | `.\godot.ps1 --headless --path . --script res://tests/run.gd` |
-| **R2** | Phase 1 | `HexTerrain` public API, shared `HexZone3D` base, demo/test decoupling | `pending` | `.\godot.ps1 --headless --path . --script res://tests/run.gd '--' --filter=hex` |
+| **R2** | Phase 1 | `HexTerrain` public API, shared `HexZone3D` base, demo/test decoupling | `done` | `.\godot.ps1 --headless --path . --script res://tests/run.gd '--' --filter=hex` |
 | **R3** | Phase 2 | `terrain_voxels`: CPU throttling, GPU pipelining, `VoxelPlanet` polish | `pending` | `--filter=voxels` + `test_voxel_gpu_compute.gd` + `bench_run.gd` / `bench_voxels_gpu.gd` |
 | **R4** | Phase 2 | `terrain_hex`: async `WorkerThreadPool` chunk baking & bounded height memo | `pending` | `--filter=hex` + `bench_run.gd '--' --filter=hex` |
 | **R5** | Phase 2 | `terrain_wfc`: 1D grid + entropy buckets, non-mutating mesh inference, live MultiMesh | `pending` | `--filter=wfc` + `bench_run.gd '--' --filter=wfc` + WFC demo verification |

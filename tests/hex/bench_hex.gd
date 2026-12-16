@@ -36,10 +36,10 @@ func _run() -> void:
 
 	var t0 := Time.get_ticks_usec()
 	get_root().add_child(terrain)
-	terrain._ensure_noise()
-	terrain._reconcile()
+	terrain.ensure_noise()
+	terrain.reconcile_now()
 	var t1 := Time.get_ticks_usec()
-	print("initial build: %d chunks in %.1f ms" % [terrain._chunks.size(), (t1 - t0) / 1000.0])
+	print("initial build: %d chunks in %.1f ms" % [terrain.active_chunk_count(), (t1 - t0) / 1000.0])
 	await process_frame
 
 	t0 = Time.get_ticks_usec()
@@ -50,7 +50,7 @@ func _run() -> void:
 
 	t0 = Time.get_ticks_usec()
 	for i in 1000:
-		terrain._reconcile()
+		terrain.reconcile_now()
 	t1 = Time.get_ticks_usec()
 	print("1000 idle reconciles: %.2f ms" % ((t1 - t0) / 1000.0))
 

@@ -659,3 +659,24 @@ func surface_height(x: float, z: float) -> float:
 	var w2 := (d00 * d21 - d01 * d20) / denom
 	var w0 := 1.0 - w1 - w2
 	return w0 * center_h + w1 * hs[sector] + w2 * hs[k1]
+
+
+## Ensures the terrain noise resource is initialized (creating the default Perlin fBM if unset).
+func ensure_noise() -> void:
+	_ensure_noise()
+
+
+## Returns the natural (unflattened) noise elevation at world `(x, z)`.
+func sample_base_height(world_xz: Vector2) -> float:
+	_ensure_noise()
+	return _noise_height_at(world_xz)
+
+
+## Maps discrete elevation level `level` into normalized `[0, 1]` gradient space.
+func level_fraction(level: int) -> float:
+	return _level_t(level)
+
+
+## Returns true if world `(x, z)` lies inside a flatten zone or roadbed core.
+func is_point_flattened(world_xz: Vector2) -> bool:
+	return _is_flattened(world_xz)
