@@ -13,8 +13,8 @@ Update this table as each milestone finishes verification:
 | Milestone | Scope | Status | Verification Command |
 | :--- | :--- | :--- | :--- |
 | **M0** | Repo skeleton, `./godot.sh`, unified test runner, launcher | `done` | `./godot.sh --headless --path . --script res://tests/run.gd -- --self-check` |
-| **M1** | `addons/terrain_voxels` (GPU/CPU Marching Cubes + Planet LOD) | `pending` | `./godot.sh --headless --path . --script res://tests/run.gd -- --filter=voxels` + GPU windowed check + screenshots |
-| **M2** | `addons/terrain_hex` (GBT Hex Terrain, LOD, LRU, Roads, Zones) | `pending` | `./godot.sh --headless --path . --script res://tests/run.gd -- --filter=hex` + screenshots |
+| **M1** | `addons/terrain_voxels` (GPU/CPU Marching Cubes + Planet LOD) | `done` | `./godot.sh --headless --path . --script res://tests/run.gd -- --filter=voxels` + GPU windowed check + screenshots |
+| **M2** | `addons/terrain_hex` (GBT Hex Terrain, LOD, LRU, Roads, Zones) | `done` | `./godot.sh --headless --path . --script res://tests/run.gd -- --filter=hex` + screenshots |
 | **M3** | `addons/terrain_heightmap` (CPU Noise/Image Heightfields + LOD) | `pending` | `./godot.sh --headless --path . --script res://tests/run.gd -- --filter=heightmap` + screenshots |
 | **M4** | `addons/terrain_clipmap` (Procedural GPU Clipmap + Collision) | `pending` | `./godot.sh --headless --path . --script res://tests/run.gd -- --filter=clipmap` + GPU windowed check + screenshots |
 | **M5** | `addons/terrain_wfc` (Pure-GDScript Chunked 3D WFC) | `pending` | `./godot.sh --headless --path . --script res://tests/run.gd -- --filter=wfc` + screenshots |

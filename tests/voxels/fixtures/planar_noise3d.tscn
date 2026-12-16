@@ -1,0 +1,27 @@
+[gd_scene format=3]
+
+[ext_resource type="Script" path="res://addons/terrain_voxels/terrain.gd" id="1"]
+[ext_resource type="Script" path="res://addons/terrain_voxels/density/noise3d_density.gd" id="2"]
+[ext_resource type="Script" path="res://addons/terrain_voxels/terrain_settings.gd" id="3"]
+
+[sub_resource type="Resource" id="density"]
+script = ExtResource("2")
+
+[sub_resource type="Resource" id="settings"]
+script = ExtResource("3")
+density = SubResource("density")
+voxel_size = 2.0
+view_distance = 2
+streaming_shape = 0
+
+[node name="Root" type="Node3D"]
+
+[node name="Camera" type="Camera3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 30, 0)
+current = true
+
+[node name="Terrain" type="Node3D" parent="." node_paths=PackedStringArray("viewers")]
+script = ExtResource("1")
+settings = SubResource("settings")
+viewers = [NodePath("../Camera")]
+generate_collision = false

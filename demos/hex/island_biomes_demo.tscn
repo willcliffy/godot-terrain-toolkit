@@ -1,0 +1,102 @@
+[gd_scene format=3]
+
+[ext_resource type="Script" path="res://demos/hex/island_biomes_demo.gd" id="1_demo"]
+[ext_resource type="Script" path="res://demos/hex/island_world.gd" id="2_world"]
+[ext_resource type="Script" path="res://demos/hex/island_plan.gd" id="3_plan"]
+[ext_resource type="Script" path="res://demos/shared/fly_camera.gd" id="4_cam"]
+[ext_resource type="Script" path="res://demos/shared/demo_hud.gd" id="5_hud"]
+
+[sub_resource type="ProceduralSkyMaterial" id="SkyMat"]
+sky_top_color = Color(0.22, 0.48, 0.8, 1)
+sky_horizon_color = Color(0.7, 0.85, 0.94, 1)
+ground_bottom_color = Color(0.08, 0.22, 0.34, 1)
+ground_horizon_color = Color(0.45, 0.65, 0.78, 1)
+
+[sub_resource type="Sky" id="SkyRes"]
+sky_material = SubResource("SkyMat")
+
+[sub_resource type="Environment" id="EnvRes"]
+background_mode = 2
+sky = SubResource("SkyRes")
+ambient_light_source = 3
+ambient_light_energy = 0.35
+tonemap_mode = 2
+fog_enabled = true
+fog_light_color = Color(0.68, 0.84, 0.94, 1)
+fog_density = 0.00025
+
+[sub_resource type="FastNoiseLite" id="BiomeNoise"]
+noise_type = 3
+seed = 432161
+frequency = 0.004
+fractal_type = 1
+fractal_octaves = 3
+
+[sub_resource type="Resource" id="PlanRes"]
+script = ExtResource("3_plan")
+biome_noise = SubResource("BiomeNoise")
+
+[sub_resource type="FastNoiseLite" id="TerrainNoise"]
+noise_type = 3
+seed = 424242
+frequency = 0.008
+fractal_type = 1
+fractal_octaves = 4
+
+[sub_resource type="FastNoiseLite" id="TreeNoise"]
+noise_type = 0
+seed = 424343
+frequency = 0.18
+fractal_type = 0
+
+[sub_resource type="StandardMaterial3D" id="WaterMat"]
+transparency = 1
+albedo_color = Color(0.06, 0.36, 0.56, 0.8)
+roughness = 0.18
+metallic = 0.1
+
+[sub_resource type="PlaneMesh" id="WaterMesh"]
+material = SubResource("WaterMat")
+size = Vector2(5000, 5000)
+
+[node name="IslandBiomesDemo" type="Node3D"]
+script = ExtResource("1_demo")
+
+[node name="WorldEnvironment" type="WorldEnvironment" parent="."]
+environment = SubResource("EnvRes")
+
+[node name="Sun" type="DirectionalLight3D" parent="."]
+transform = Transform3D(0.819152, 0.469846, -0.32899, 0, 0.573576, 0.819152, 0.573576, -0.67101, 0.469846, 0, 120, 0)
+light_color = Color(1, 0.95, 0.84, 1)
+light_energy = 1.05
+shadow_enabled = true
+
+[node name="Water" type="MeshInstance3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, -6.5, 0)
+cast_shadow = 0
+mesh = SubResource("WaterMesh")
+
+[node name="FlyCamera" type="Camera3D" parent="."]
+far = 2500.0
+script = ExtResource("4_cam")
+move_speed = 65.0
+
+[node name="IslandWorld" type="Node3D" parent="." node_paths=PackedStringArray("focus")]
+script = ExtResource("2_world")
+island_plan = SubResource("PlanRes")
+hex_size = 2.0
+levels = 12
+step_height = 2.5
+noise = SubResource("TerrainNoise")
+lod_distances = PackedFloat32Array(280, 440, 640)
+lod_y_sink = 0.25
+max_chunk_builds_per_frame = 4
+focus = NodePath("../FlyCamera")
+tree_noise = SubResource("TreeNoise")
+tree_density = 0.36
+tree_scale_range = Vector2(0.85, 1.3)
+
+[node name="DemoHUD" type="CanvasLayer" parent="."]
+script = ExtResource("5_hud")
+title_text = "Hex Terrain — Island & Biomes"
+controls_text = "WASD/QE: Fly | Shift: Fast | Right-Click / Tab: Look | T: Smooth/Stepped | Esc: Launcher"

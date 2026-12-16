@@ -1,0 +1,125 @@
+[gd_scene format=3]
+
+[ext_resource type="Script" path="res://demos/hex/infinite_hex_demo.gd" id="1_demo"]
+[ext_resource type="Script" path="res://addons/terrain_hex/hex_terrain.gd" id="2_terrain"]
+[ext_resource type="Script" path="res://addons/terrain_hex/hex_road_path.gd" id="3_road"]
+[ext_resource type="Script" path="res://addons/terrain_hex/hex_flatten_zone.gd" id="4_flatten"]
+[ext_resource type="Script" path="res://addons/terrain_hex/hex_tree_skip_zone.gd" id="5_skip"]
+[ext_resource type="Script" path="res://demos/shared/fly_camera.gd" id="6_cam"]
+[ext_resource type="Script" path="res://demos/shared/demo_hud.gd" id="7_hud"]
+
+[sub_resource type="ProceduralSkyMaterial" id="SkyMat"]
+sky_top_color = Color(0.26, 0.52, 0.84, 1)
+sky_horizon_color = Color(0.72, 0.84, 0.94, 1)
+ground_bottom_color = Color(0.14, 0.18, 0.16, 1)
+ground_horizon_color = Color(0.55, 0.66, 0.68, 1)
+
+[sub_resource type="Sky" id="SkyRes"]
+sky_material = SubResource("SkyMat")
+
+[sub_resource type="Environment" id="EnvRes"]
+background_mode = 2
+sky = SubResource("SkyRes")
+ambient_light_source = 3
+ambient_light_energy = 0.35
+tonemap_mode = 2
+fog_enabled = true
+fog_light_color = Color(0.68, 0.82, 0.92, 1)
+fog_density = 0.00035
+
+[sub_resource type="FastNoiseLite" id="TerrainNoise"]
+noise_type = 3
+seed = 2026
+frequency = 0.0085
+fractal_type = 1
+fractal_octaves = 4
+
+[sub_resource type="FastNoiseLite" id="TreeNoise"]
+noise_type = 0
+seed = 4243
+frequency = 0.16
+fractal_type = 0
+
+[sub_resource type="Gradient" id="TerrainGradient"]
+offsets = PackedFloat32Array(0, 0.32, 0.65, 0.86, 1)
+colors = PackedColorArray(0.08, 0.24, 0.1, 1, 0.2, 0.44, 0.16, 1, 0.44, 0.5, 0.24, 1, 0.5, 0.45, 0.36, 1, 0.82, 0.8, 0.76, 1)
+
+[sub_resource type="Curve3D" id="RoadCurve"]
+_data = {
+"points": PackedVector3Array(0, 0, 0, 28, 0, 18, -145, 0, -55, -28, 0, -4, 28, 0, 4, -52, 0, 16, -26, 0, 12, 26, 0, -12, 32, 0, -14, -28, 0, -16, 0, 0, 0, 130, 0, 42),
+"tilts": PackedFloat32Array(0, 0, 0, 0)
+}
+point_count = 4
+
+[sub_resource type="StandardMaterial3D" id="PadMarkerMat"]
+albedo_color = Color(0.84, 0.76, 0.62, 1)
+roughness = 0.8
+
+[sub_resource type="CylinderMesh" id="PadMarkerMesh"]
+material = SubResource("PadMarkerMat")
+top_radius = 1.4
+bottom_radius = 1.8
+height = 4.5
+radial_segments = 6
+
+[node name="InfiniteHexDemo" type="Node3D"]
+script = ExtResource("1_demo")
+
+[node name="WorldEnvironment" type="WorldEnvironment" parent="."]
+environment = SubResource("EnvRes")
+
+[node name="Sun" type="DirectionalLight3D" parent="."]
+transform = Transform3D(0.788011, 0.411955, -0.457536, 0, 0.743145, 0.669131, 0.615661, -0.527282, 0.585606, 0, 80, 0)
+light_color = Color(1, 0.95, 0.86, 1)
+light_energy = 1.05
+shadow_enabled = true
+
+[node name="FlyCamera" type="Camera3D" parent="."]
+far = 1500.0
+script = ExtResource("6_cam")
+move_speed = 42.0
+
+[node name="HexTerrain" type="Node3D" parent="." node_paths=PackedStringArray("focus")]
+script = ExtResource("2_terrain")
+hex_size = 2.2
+levels = 12
+step_height = 3.5
+noise = SubResource("TerrainNoise")
+color_gradient = SubResource("TerrainGradient")
+lod_distances = PackedFloat32Array(120, 260, 480)
+lod_y_sink = 0.25
+max_chunk_builds_per_frame = 4
+focus = NodePath("../FlyCamera")
+tree_noise = SubResource("TreeNoise")
+tree_density = 0.34
+tree_scale_range = Vector2(0.85, 1.35)
+
+[node name="Road" type="Path3D" parent="HexTerrain"]
+script = ExtResource("3_road")
+curve = SubResource("RoadCurve")
+road_width = 12.0
+falloff = 10.0
+smoothing_passes = 2
+surface_offset = 0.65
+
+[node name="ClearingPad" type="Node3D" parent="HexTerrain"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 18, 0, 32)
+script = ExtResource("4_flatten")
+radius = 16.0
+falloff = 10.0
+height = 4.0
+snap_to_level = true
+
+[node name="BeaconPillar" type="MeshInstance3D" parent="HexTerrain/ClearingPad"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 5.75, 0)
+mesh = SubResource("PadMarkerMesh")
+
+[node name="MeadowSkipZone" type="Node3D" parent="HexTerrain"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -38, 0, -24)
+script = ExtResource("5_skip")
+radius = 22.0
+
+[node name="DemoHUD" type="CanvasLayer" parent="."]
+script = ExtResource("7_hud")
+title_text = "Hex Terrain — Infinite Streamed GBT"
+controls_text = "WASD/QE: Fly | Shift: Fast | Right-Click / Tab: Look | T: Smooth/Stepped | Esc: Launcher"

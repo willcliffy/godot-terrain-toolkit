@@ -1,0 +1,94 @@
+[gd_scene load_steps=11 format=3]
+
+[ext_resource type="Script" path="res://demos/voxels/planar_heightmap_demo.gd" id="1_demo"]
+[ext_resource type="Script" path="res://addons/terrain_voxels/terrain.gd" id="2_terrain"]
+[ext_resource type="Script" path="res://addons/terrain_voxels/terrain_settings.gd" id="3_settings"]
+[ext_resource type="Script" path="res://addons/terrain_voxels/density/heightmap_density.gd" id="4_density"]
+[ext_resource type="Shader" path="res://demos/voxels/voxel_terrain_surface.gdshader" id="5_shader"]
+[ext_resource type="Script" path="res://demos/shared/fly_camera.gd" id="6_cam"]
+[ext_resource type="Script" path="res://demos/shared/demo_hud.gd" id="7_hud"]
+
+[sub_resource type="ProceduralSkyMaterial" id="sky_mat"]
+sky_top_color = Color(0.22, 0.45, 0.78, 1)
+sky_horizon_color = Color(0.72, 0.82, 0.92, 1)
+ground_bottom_color = Color(0.18, 0.2, 0.22, 1)
+ground_horizon_color = Color(0.55, 0.62, 0.68, 1)
+
+[sub_resource type="Sky" id="sky"]
+sky_material = SubResource("sky_mat")
+
+[sub_resource type="Environment" id="env"]
+background_mode = 2
+sky = SubResource("sky")
+ambient_light_source = 3
+ambient_light_sky_contribution = 0.5
+tonemap_mode = 2
+fog_enabled = true
+fog_light_color = Color(0.72, 0.82, 0.92, 1)
+fog_density = 0.0009
+fog_sky_affect = 0.25
+
+[sub_resource type="FastNoiseLite" id="noise"]
+noise_type = 2
+seed = 17
+frequency = 0.015
+fractal_type = 1
+fractal_octaves = 5
+
+[sub_resource type="Resource" id="density"]
+script = ExtResource("4_density")
+noise = SubResource("noise")
+base_height = 0.0
+amplitude = 34.0
+
+[sub_resource type="ShaderMaterial" id="terrain_mat"]
+render_priority = 0
+shader = ExtResource("5_shader")
+shader_parameter/color_low = Color(0.14, 0.34, 0.14, 1)
+shader_parameter/color_mid = Color(0.32, 0.52, 0.2, 1)
+shader_parameter/color_high = Color(0.5, 0.44, 0.36, 1)
+shader_parameter/color_peak = Color(0.9, 0.92, 0.96, 1)
+shader_parameter/color_cliff = Color(0.34, 0.29, 0.25, 1)
+shader_parameter/color_cave = Color(0.18, 0.16, 0.15, 1)
+shader_parameter/height_bands = Vector4(-8, -1, 5, 11)
+shader_parameter/noise_scale = 0.1
+
+[sub_resource type="Resource" id="settings"]
+script = ExtResource("3_settings")
+density = SubResource("density")
+material = SubResource("terrain_mat")
+chunk_voxels = 32
+voxel_size = 1.0
+chunk_y_min = -1
+chunk_y_max = 1
+streaming_shape = 0
+view_distance = 6
+collision_distance = 1
+
+[node name="PlanarHeightmapDemo" type="Node3D"]
+script = ExtResource("1_demo")
+
+[node name="WorldEnvironment" type="WorldEnvironment" parent="."]
+environment = SubResource("env")
+
+[node name="DirectionalLight3D" type="DirectionalLight3D" parent="."]
+transform = Transform3D(0.743145, -0.427858, 0.514496, 0, 0.768842, 0.639439, -0.669131, -0.475196, 0.571361, 0, 60, 0)
+light_energy = 1.5
+shadow_enabled = true
+
+[node name="FlyCamera" type="Camera3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 0.92, 0.39, 0, -0.39, 0.92, -34, 26, 42)
+current = true
+far = 1500.0
+script = ExtResource("6_cam")
+move_speed = 36.0
+
+[node name="Terrain" type="Node3D" parent="." node_paths=PackedStringArray("viewers")]
+script = ExtResource("2_terrain")
+settings = SubResource("settings")
+viewers = [NodePath("../FlyCamera")]
+generate_collision = false
+
+[node name="DemoHUD" type="CanvasLayer" parent="."]
+script = ExtResource("7_hud")
+title_text = "Terrain Voxels — Planar Heightmap"

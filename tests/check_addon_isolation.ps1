@@ -25,7 +25,7 @@ foreach ($required in @("plugin.cfg", "plugin.gd", "README.md")) {
 $forbiddenHits = Get-ChildItem -Path $addonSrc -Recurse -File -Include *.gd,*.gdshader,*.glsl,*.tscn,*.tres |
     Select-String -Pattern 'res://demos/|res://addons/' -ErrorAction SilentlyContinue
 if ($forbiddenHits) {
-    Write-Error "Forbidden hardcoded res://addons/ or res://demos/ path found in addons\$AddonName:"
+    Write-Error "Forbidden hardcoded res://addons/ or res://demos/ path found in addons\${AddonName}:"
     $forbiddenHits | ForEach-Object { Write-Host "  $($_.Path):$($_.LineNumber): $($_.Line.Trim())" }
     exit 1
 }
@@ -56,7 +56,7 @@ enabled=PackedStringArray("res://addons/$AddonName/plugin.cfg")
         exit 1
     }
 
-    $probeOutput = & $godotPs1 --headless --path $tmpDir --script res://iso_probe.gd -- $AddonName 2>&1
+    $probeOutput = & $godotPs1 --headless --path $tmpDir --script res://iso_probe.gd "--" $AddonName 2>&1
     $probeExit = $LASTEXITCODE
     $probeOutput | ForEach-Object { Write-Host $_ }
 

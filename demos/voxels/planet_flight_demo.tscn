@@ -1,0 +1,97 @@
+[gd_scene load_steps=12 format=3]
+
+[ext_resource type="Script" path="res://demos/voxels/planet_flight_demo.gd" id="1_demo"]
+[ext_resource type="Script" path="res://addons/terrain_voxels/planet/planet.gd" id="2_planet"]
+[ext_resource type="Script" path="res://addons/terrain_voxels/planet/planet_config.gd" id="3_config"]
+[ext_resource type="Script" path="res://addons/terrain_voxels/planet/lod_tier.gd" id="4_tier"]
+[ext_resource type="Script" path="res://addons/terrain_voxels/terrain_settings.gd" id="5_settings"]
+[ext_resource type="Script" path="res://demos/shared/fly_camera.gd" id="6_cam"]
+[ext_resource type="Script" path="res://demos/shared/demo_hud.gd" id="7_hud"]
+
+[sub_resource type="Environment" id="env"]
+background_mode = 1
+background_color = Color(0.012, 0.016, 0.032, 1)
+ambient_light_source = 2
+ambient_light_color = Color(0.12, 0.16, 0.25, 1)
+ambient_light_energy = 0.45
+tonemap_mode = 2
+
+[sub_resource type="Resource" id="tier_far"]
+script = ExtResource("4_tier")
+kind = &"far"
+enter_distance = inf
+exit_margin = 0.0
+
+[sub_resource type="Resource" id="tier_mid"]
+script = ExtResource("4_tier")
+kind = &"mid"
+enter_distance = 25000.0
+exit_margin = 2500.0
+
+[sub_resource type="Resource" id="tier_near"]
+script = ExtResource("4_tier")
+kind = &"near"
+enter_distance = 2800.0
+exit_margin = 300.0
+
+[sub_resource type="Resource" id="terrain_settings"]
+script = ExtResource("5_settings")
+chunk_voxels = 32
+voxel_size = 8.0
+streaming_shape = 1
+view_distance = 5
+collision_distance = 1
+
+[sub_resource type="Resource" id="planet_config"]
+script = ExtResource("3_config")
+seed = 22
+radius = 8000.0
+surface_noise_frequency = 0.00018
+surface_noise_octaves = 5
+surface_amplitude = 380.0
+detail_noise_frequency = 0.006
+detail_noise_octaves = 4
+detail_amplitude = 5.0
+falloff = 8.0
+color_low = Color(0.11, 0.28, 0.45, 1)
+color_mid = Color(0.28, 0.52, 0.42, 1)
+color_high = Color(0.68, 0.72, 0.62, 1)
+color_steep = Color(0.3, 0.33, 0.37, 1)
+color_peak = Color(0.95, 0.97, 1, 1)
+has_atmosphere = true
+atmosphere_color = Color(0.42, 0.74, 1, 1)
+atmosphere_height = 760.0
+atmosphere_density = 1.25
+navigable_radius = 10800.0
+tiers = Array[ExtResource("4_tier")]([SubResource("tier_far"), SubResource("tier_mid"), SubResource("tier_near")])
+mid_grid = 128
+terrain_settings = SubResource("terrain_settings")
+
+[node name="PlanetFlightDemo" type="Node3D"]
+script = ExtResource("1_demo")
+
+[node name="WorldEnvironment" type="WorldEnvironment" parent="."]
+environment = SubResource("env")
+
+[node name="Sun" type="DirectionalLight3D" parent="."]
+transform = Transform3D(0.173648, -0.34202, 0.923494, 0, 0.93798, 0.346689, -0.984808, -0.060302, 0.162879, 0, 12000, 0)
+light_energy = 1.85
+
+[node name="FlyCamera" type="Camera3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 0.97, 0.22, 0, -0.22, 0.97, 7500, 3400, 15200)
+current = true
+near = 1.0
+far = 120000.0
+script = ExtResource("6_cam")
+move_speed = 320.0
+boost_multiplier = 8.0
+
+[node name="VoxelPlanet" type="Node3D" parent="." node_paths=PackedStringArray("viewer")]
+script = ExtResource("2_planet")
+config = SubResource("planet_config")
+viewer = NodePath("../FlyCamera")
+auto_update_lod = true
+
+[node name="DemoHUD" type="CanvasLayer" parent="."]
+script = ExtResource("7_hud")
+title_text = "Terrain Voxels — Standalone Planet LOD"

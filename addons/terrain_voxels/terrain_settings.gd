@@ -1,0 +1,43 @@
+extends Resource
+class_name VoxelTerrainSettings
+## Everything that determines terrain shape. Two peers with equal settings
+## (including noise seeds) generate identical collision.
+
+## What the terrain looks like: VoxelHeightmapDensity, VoxelNoise3DDensity, VoxelPlanetDensity, or a custom source.
+@export var density: VoxelDensitySource = VoxelHeightmapDensity.new()
+## Density value at which the surface sits.
+@export var iso_level: float = 0.0
+@export var material: Material
+
+@export_group("Chunks")
+## Voxels per chunk axis.
+@export_range(4, 64, 1) var chunk_voxels: int = 32
+## Size of one voxel in meters.
+@export var voxel_size: float = 1.0
+## Vertical range of chunk layers to generate (inclusive, in chunk units).
+## Chunks with no surface are skipped cheaply, so a generous range costs little.
+## Ignored in SPHERICAL streaming, which covers a 3D ball around each viewer.
+@export var chunk_y_min: int = -1
+@export var chunk_y_max: int = 1
+
+@export_group("Streaming")
+## Shape of the streamed region: PLANAR streams a horizontal disc around each viewer,
+## SPHERICAL streams a 3D ball of chunks, skipping chunks the density source proves
+## hold no surface (used by planets).
+enum StreamingShape { PLANAR, SPHERICAL }
+@export var streaming_shape: StreamingShape = StreamingShape.PLANAR
+## Radius, in chunks, around each viewer that gets visible meshes (horizontal in
+## PLANAR mode, 3D in SPHERICAL mode).
+@export var view_distance: int = 6
+## Radius, in chunks, around each viewer that gets collision (horizontal in PLANAR
+## mode, 3D in SPHERICAL mode).
+@export var collision_distance: int = 1
+## Collision is marched every Nth voxel. Higher is faster to build but less accurate.
+## Must divide chunk_voxels; otherwise 1 is used.
+@export_range(1, 8, 1) var collision_stride: int = 2
+
+func chunk_world_size() -> float:
+	return chunk_voxels * voxel_size
+
+func effective_collision_stride() -> int:
+	return collision_stride if chunk_voxels % collision_stride == 0 else 1

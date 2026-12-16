@@ -37,19 +37,12 @@ func _initialize() -> void:
 					continue
 		loaded += 1
 
-	# Also instantiate and free the EditorPlugin script if present (without editor interface calls)
+	# Verify the EditorPlugin script loads and parses cleanly (EditorPlugin cannot be instantiated outside the editor).
 	var plugin_path := addon_dir.path_join("plugin.gd")
 	var plugin_script := ResourceLoader.load(plugin_path) as GDScript
-	if plugin_script == null:
+	if plugin_script == null or plugin_script.get_source_code().is_empty():
 		push_error("iso_probe: missing or unloadable %s" % plugin_path)
 		failed += 1
-	else:
-		var plugin_inst := plugin_script.new()
-		if plugin_inst == null:
-			push_error("iso_probe: could not instantiate %s" % plugin_path)
-			failed += 1
-		elif plugin_inst is Node:
-			plugin_inst.free()
 
 	print("ISO_PROBE(%s): loaded=%d failed=%d" % [addon_name, loaded, failed])
 	quit(1 if failed > 0 else 0)

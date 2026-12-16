@@ -1,0 +1,14 @@
+[remap]
+
+importer="glsl"
+type="RDShaderFile"
+uid="uid://drxe0j5yt143j"
+path="res://.godot/imported/marching_cubes.glsl-97701b8710fe2ac0da6c14f721707b68.res"
+
+[deps]
+
+source_file="res://addons/terrain_voxels/marching_cubes/marching_cubes.glsl"
+dest_files=["res://.godot/imported/marching_cubes.glsl-97701b8710fe2ac0da6c14f721707b68.res"]
+
+[params]
+
