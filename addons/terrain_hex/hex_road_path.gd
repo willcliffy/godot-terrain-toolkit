@@ -255,6 +255,38 @@ func has_pending_remesh() -> bool:
 	return _remesh_queued
 
 
+## Returns an immutable plain-data snapshot (baked world polyline + profile) for thread-safe baking.
+func create_bake_snapshot() -> Dictionary:
+	_refresh_if_dirty()
+	var world_pts := PackedVector2Array()
+	var offsets := PackedFloat32Array()
+	if _flat_curve != null:
+		var baked := _flat_curve.get_baked_points()
+		world_pts.resize(baked.size())
+		offsets.resize(baked.size())
+		var acc := 0.0
+		for i in baked.size():
+			var wp := to_global(baked[i])
+			var xz := Vector2(wp.x, wp.z)
+			world_pts[i] = xz
+			if i > 0:
+				acc += world_pts[i - 1].distance_to(xz)
+			offsets[i] = acc
+	return {
+		"kind": &"road",
+		"points": world_pts,
+		"offsets": offsets,
+		"total_len": offsets[offsets.size() - 1] if not offsets.is_empty() else 0.0,
+		"bounds": _bounds,
+		"profile": _profile.duplicate(),
+		"profile_len": _profile_len,
+		"road_width": road_width,
+		"falloff": falloff,
+		"follow_terrain": follow_terrain,
+		"constant_height": _constant_height(),
+	}
+
+
 func _refresh_if_dirty() -> void:
 	if _dirty:
 		_refresh_cache()

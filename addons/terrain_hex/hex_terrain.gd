@@ -13,6 +13,8 @@ extends "hex_geometry.gd"
 ## from this HexTerrain and elevation stays a single pure function.
 
 const ChunkScript := preload("hex_chunk.gd")
+const BakeWorker := preload("hex_bake_worker.gd")
+const HexGeomScript := preload("hex_geometry.gd")
 
 signal regenerated
 signal chunk_loaded(key: Vector3i)
@@ -25,6 +27,10 @@ signal chunk_unloaded(key: Vector3i)
 @export var unload_radius := 250.0
 ## Generation budget per frame in runtime streaming.
 @export var max_chunk_builds_per_frame := 2
+## Stream chunk geometry, level caches, collision faces, and tree transforms on WorkerThreadPool.
+@export var async_streaming: bool = true
+## Max concurrent background chunk jobs (0 = CPU cores - 1).
+@export var max_jobs: int = 0
 ## Node3D to center streaming around. Falls back to active Camera3D at runtime when null.
 @export var viewer: Node3D:
 	set(value):
@@ -159,6 +165,42 @@ var _pending_tree_regions: Array = []
 var _pending_tree_zones: Array = []
 var _zone_flush_queued := false
 
+var _generation_id: int = 1
+var _snapshot: Dictionary = {}
+var _snapshot_gen: int = -1
+var _pending_tasks: Dictionary = {} # Vector3i -> int (generation_id)
+var _all_tasks: Array[int] = []
+var _inbox := _AsyncInbox.new()
+var _ready_keys: Dictionary = {} # Vector3i -> generation_id
+
+
+class _AsyncInbox extends RefCounted:
+	var mutex := Mutex.new()
+	var results: Array[Dictionary] = []
+
+	func push(item: Dictionary) -> void:
+		mutex.lock()
+		results.append(item)
+		mutex.unlock()
+
+	func pop_all() -> Array[Dictionary]:
+		mutex.lock()
+		var out := results.duplicate()
+		results.clear()
+		mutex.unlock()
+		return out
+
+	func clear() -> void:
+		mutex.lock()
+		results.clear()
+		mutex.unlock()
+
+	func is_empty() -> bool:
+		mutex.lock()
+		var e := results.is_empty()
+		mutex.unlock()
+		return e
+
 
 func _ready() -> void:
 	_recompute_lattice()
@@ -178,7 +220,14 @@ func _ready() -> void:
 			viewer = get_viewport().get_camera_3d()
 		if debug_surface_marker:
 			_make_surface_marker()
-		_reconcile()
+		if _use_async_streaming():
+			_reconcile_async()
+		else:
+			_reconcile()
+
+
+func _exit_tree() -> void:
+	_cancel_and_wait_tasks()
 
 
 func _process(delta: float) -> void:
@@ -187,7 +236,10 @@ func _process(delta: float) -> void:
 		return
 	if debug_focus_wasd and viewer != null:
 		_drive_focus(delta)
-	_reconcile()
+	if _use_async_streaming():
+		_reconcile_async()
+	else:
+		_reconcile()
 	if _marker != null:
 		var fp := _focus_world()
 		_marker.global_position = Vector3(fp.x, surface_height(fp.x, fp.y), fp.y)
@@ -253,7 +305,7 @@ func parked_chunk_count() -> int:
 
 ## Returns true once streaming has settled with no pending chunk builds around the viewer.
 func is_stream_settled() -> bool:
-	return _stream_settled
+	return _stream_settled and _pending_tasks.is_empty() and _inbox.is_empty() and _deferred_uploads.is_empty()
 
 
 ## Returns true if a deferred rebuild or scoped zone flush is currently queued.
@@ -325,6 +377,7 @@ func _do_rebuild() -> void:
 	_rebuild_queued = false
 	if not is_inside_tree():
 		return
+	_invalidate_async()
 	_ensure_noise()
 	_invalidate_heights()
 	_snapshot_zone_regions()
@@ -507,6 +560,9 @@ func build_chunk(cc: Vector2i, lod: int = 0) -> void:
 ## session, but strip ownership the moment before the scene serializes so the
 ## procedural map is never written into the .tscn — then restore it afterward.
 func _notification(what: int) -> void:
+	if what == NOTIFICATION_PREDELETE:
+		_cancel_and_wait_tasks()
+		return
 	if not Engine.is_editor_hint():
 		return
 	# Sweep by child + script rather than the _chunks/_cache tables, so a chunk
@@ -525,6 +581,7 @@ func _notification(what: int) -> void:
 ## Re-bake every resident chunk's mesh in place. Drives the smooth/stepped
 ## toggle — geometry depends on `smooth`, the level caches do not.
 func _rebuild_resident_meshes() -> void:
+	_invalidate_async()
 	# Parked chunks were baked under the old setting; drop them rather than revive
 	# stale geometry. (Reviving them later rebuilds fresh.)
 	_flush_cache()
@@ -712,6 +769,7 @@ func _apply_zone_edits() -> void:
 	if terrain_regions.is_empty() and tree_regions.is_empty():
 		return
 	if not terrain_regions.is_empty():
+		_invalidate_async()
 		_invalidate_heights()
 	for key in _chunks:
 		var chunk = _chunks[key]
@@ -816,6 +874,7 @@ func _is_tree_skipped(w: Vector2) -> bool:
 func _rebuild_all_trees() -> void:
 	if not is_inside_tree():
 		return
+	_invalidate_async()
 	_flush_cache()
 	for chunk in _chunks.values():
 		if chunk != null:
@@ -861,19 +920,7 @@ func tree_transforms_for_chunk(center: Vector2i) -> Array[Transform3D]:
 ## mix), so placement is stable across rebuilds without a stored RNG.
 func _tree_hash(coord: Vector2i) -> Vector4:
 	var s: int = tree_noise.seed if tree_noise != null else 0
-	return Vector4(
-		_hash01(coord.x, coord.y, s),
-		_hash01(coord.x, coord.y, s + 101),
-		_hash01(coord.x, coord.y, s + 202),
-		_hash01(coord.x, coord.y, s + 303),
-	)
-
-
-func _hash01(x: int, y: int, s: int) -> float:
-	var h := x * 374761393 + y * 668265263 + s * 2246822519
-	h = (h ^ (h >> 13)) * 1274126177
-	h = h ^ (h >> 16)
-	return float(h & 0x7FFFFFFF) / float(0x7FFFFFFF)
+	return BakeWorker.tree_hash(coord, s)
 
 
 ## Create the throwaway surface-query marker (a small unshaded sphere).
@@ -891,3 +938,187 @@ func _make_surface_marker() -> void:
 	m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	_marker.material_override = m
 	add_child(_marker)
+
+
+# =====================================================================
+# Async WorkerThreadPool streaming pipeline (R4).
+# =====================================================================
+
+var _deferred_uploads: Array[Dictionary] = []
+
+
+func _use_async_streaming() -> bool:
+	if not async_streaming or Engine.is_editor_hint():
+		return false
+	var scr: Script = get_script()
+	return scr != null and scr.get_base_script() == HexGeomScript
+
+
+func _invalidate_async() -> void:
+	_generation_id += 1
+	_snapshot_gen = -1
+	_pending_tasks.clear()
+	_ready_keys.clear()
+	_deferred_uploads.clear()
+	_inbox.clear()
+	_stream_settled = false
+
+
+func _current_snapshot() -> Dictionary:
+	if _snapshot_gen == _generation_id and not _snapshot.is_empty():
+		return _snapshot
+	_ensure_noise()
+	var zone_snaps: Array = []
+	for z in _zones:
+		if not is_instance_valid(z) or not z.is_inside_tree():
+			continue
+		if z.has_method("create_bake_snapshot"):
+			if z is HexRoadPath3D:
+				zone_snaps.append(z.create_bake_snapshot())
+			else:
+				zone_snaps.append(z.create_bake_snapshot(_zone_target(z)))
+	var tree_snaps: Array = []
+	for z in _tree_skip_zones:
+		if is_instance_valid(z) and z.is_inside_tree() and z.has_method("create_bake_snapshot"):
+			tree_snaps.append(z.create_bake_snapshot())
+
+	var needed_lods := {chunk_level: true}
+	for lod_i in range(0, lod_distances.size() + 1):
+		needed_lods[lod_i] = true
+		needed_lods[lod_i + chunk_level] = true
+	var lattices_copy := {}
+	for n: int in needed_lods:
+		lattices_copy[n] = _lattice(n).duplicate()
+	var stamps_copy := {}
+	stamps_copy[chunk_level] = _stamp(chunk_level).duplicate()
+
+	_snapshot = {
+		"hex_size": hex_size,
+		"chunk_level": chunk_level,
+		"levels": levels,
+		"step_height": step_height,
+		"smooth": smooth,
+		"skirt_depth": skirt_depth,
+		"has_lods": not lod_distances.is_empty(),
+		"noise": noise.duplicate(true),
+		"tree_noise": tree_noise.duplicate(true) if tree_noise != null else null,
+		"color_gradient": color_gradient.duplicate(true) if color_gradient != null else null,
+		"has_tree_mesh": tree_mesh != null,
+		"tree_density": tree_density,
+		"tree_scale_range": tree_scale_range,
+		"tree_seed": tree_noise.seed if tree_noise != null else 0,
+		"zones": zone_snaps,
+		"tree_zones": tree_snaps,
+		"lattices": lattices_copy,
+		"stamps": stamps_copy,
+		"corner_cache": _corner_offsets_cache.duplicate(),
+	}
+	_snapshot_gen = _generation_id
+	return _snapshot
+
+
+static func _run_worker_task(inbox: _AsyncInbox, snap: Dictionary, center: Vector2i, lod: int, gen: int) -> void:
+	var result := BakeWorker.bake_chunk(snap, center, lod)
+	result["gen"] = gen
+	inbox.push(result)
+
+
+func _reap_completed_tasks() -> void:
+	for i in range(_all_tasks.size() - 1, -1, -1):
+		var tid := _all_tasks[i]
+		if WorkerThreadPool.is_task_completed(tid):
+			WorkerThreadPool.wait_for_task_completion(tid)
+			_all_tasks.remove_at(i)
+
+
+func _cancel_and_wait_tasks() -> void:
+	_invalidate_async()
+	for tid in _all_tasks:
+		WorkerThreadPool.wait_for_task_completion(tid)
+	_all_tasks.clear()
+	_inbox.clear()
+
+
+func _reconcile_async() -> void:
+	_reap_completed_tasks()
+	var incoming := _inbox.pop_all()
+	for item in incoming:
+		var k: Vector3i = item["key"]
+		_pending_tasks.erase(k)
+		if int(item["gen"]) == _generation_id:
+			_ready_keys[k] = _generation_id
+			_deferred_uploads.append(item)
+
+	var fp := _focus_world()
+	if _stream_settled and fp == _settled_focus and _pending_tasks.is_empty() and _deferred_uploads.is_empty():
+		return
+
+	var wanted := _wanted_set(fp)
+	if lod_distances.is_empty():
+		for key in _chunks.keys():
+			if axial_to_world(key.x, key.y).distance_to(fp) > unload_radius:
+				_park_chunk(key)
+	else:
+		for key in _chunks.keys():
+			if not wanted.has(key):
+				_park_chunk(key)
+
+	var budget := max_chunk_builds_per_frame
+	if budget > 0 and not _deferred_uploads.is_empty():
+		var uploaded := 0
+		var keep: Array[Dictionary] = []
+		for i in _deferred_uploads.size():
+			var item := _deferred_uploads[i]
+			var k: Vector3i = item["key"]
+			if int(item["gen"]) != _generation_id or not wanted.has(k) or _chunks.has(k):
+				_ready_keys.erase(k)
+				continue
+			if uploaded < budget:
+				_ready_keys.erase(k)
+				_attach_baked_chunk(k, item)
+				uploaded += 1
+			else:
+				keep.append(item)
+		_deferred_uploads = keep
+
+	var missing: Array = []
+	for key in wanted:
+		if _chunks.has(key) or _revive(key):
+			continue
+		if _pending_tasks.has(key) or _ready_keys.has(key):
+			continue
+		missing.append(key)
+
+	if budget > 0 and not missing.is_empty():
+		var jobs_cap := max_jobs if max_jobs > 0 else maxi(1, OS.get_processor_count() - 1)
+		if missing.size() > 1:
+			missing.sort_custom(func(a: Vector3i, b: Vector3i) -> bool:
+				return wanted[a] < wanted[b])
+		var snap := _current_snapshot()
+		for key: Vector3i in missing:
+			if _pending_tasks.size() >= jobs_cap:
+				break
+			var center := Vector2i(key.x, key.y)
+			var tid := WorkerThreadPool.add_task(
+				_run_worker_task.bind(_inbox, snap, center, key.z, _generation_id),
+				false,
+				"Hex chunk bake"
+			)
+			_pending_tasks[key] = _generation_id
+			_all_tasks.append(tid)
+
+	var all_resident := true
+	for key in wanted:
+		if not _chunks.has(key):
+			all_resident = false
+			break
+	_stream_settled = all_resident and _pending_tasks.is_empty() and _deferred_uploads.is_empty() and _inbox.is_empty()
+	_settled_focus = fp
+
+
+func _attach_baked_chunk(key: Vector3i, bake: Dictionary) -> void:
+	var chunk := ChunkScript.new()
+	_chunks[key] = chunk
+	add_child.call_deferred(chunk)
+	chunk.setup_from_bake(self, Vector2i(key.x, key.y), key.z, bake)
+	chunk_loaded.emit(key)

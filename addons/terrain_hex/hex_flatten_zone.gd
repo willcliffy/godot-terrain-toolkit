@@ -58,3 +58,16 @@ func weight_at(p: Vector2) -> float:
 	if falloff <= 0.0:
 		return 0.0
 	return 1.0 - smoothstep(0.0, falloff, d)
+
+
+## Returns an immutable plain-data snapshot for thread-safe background baking.
+func create_bake_snapshot(resolved_target: float) -> Dictionary:
+	return {
+		"kind": &"flatten",
+		"shape": shape,
+		"center": center_world(),
+		"radius": radius,
+		"extents": extents,
+		"falloff": falloff,
+		"target": resolved_target,
+	}

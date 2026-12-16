@@ -35,7 +35,27 @@ Workload: `VoxelMarchingCubesGPU` multi-batch sphere surface dispatch under `128
 
 ## R4: `terrain_hex` (Async `WorkerThreadPool` Baking & Bounded Height Memo)
 
-*Pending execution of R4.*
+### Flyover Streaming (`tests/hex/bench_hex.gd::bench_flyover_streaming`)
+Workload: `HexTerrain` (`chunk_level = 3`, `lod_distances = [140, 320, 680]`, `max_chunk_builds_per_frame = 4`, trees + road + flatten zone), 70 flyover steps + settle.
+
+| Metric | Before (Sync Main-Thread Bake) | After (`WorkerThreadPool` Snapshot Bake) | Delta / Speedup |
+| :--- | :--- | :--- | :--- |
+| **`median_ms` frame time** | `46.44 ms` | **`7.06 ms`** | **`-84.8%`** (`6.58x` faster) |
+| **`p95_ms` frame time** | `57.09 ms` | **`12.24 ms`** | **`-78.6%`** (`4.66x` faster) |
+| **`max_ms` peak frame** | `59.84 ms` | **`12.47 ms`** | **`-79.2%`** (`4.80x` faster) |
+| **`mean_ms` frame time** | `43.60 ms` | **`7.62 ms`** | **`-82.5%`** |
+| **Total settle `wall_ms`** | `3052.23 ms` | **`556.29 ms`** | **`-81.8%`** (`5.49x` faster) |
+
+### Height Memo Eviction Sweep (`tests/hex/bench_hex.gd::bench_memo_eviction_sweep`)
+Workload: `22` batches × `4096` unique `surface_height()` lattice queries (`90,112 > 65,536` cap) + `512` hot re-reads per batch.
+
+| Metric | Before (Wholesale `.clear()` at 65,536) | After (Two-Gen `32,768` Warm Rotation) | Delta |
+| :--- | :--- | :--- | :--- |
+| **`median_ms` batch time** | `33.86 ms` | `28.39 ms` | `-16.2%` |
+| **`p95_ms` batch time** | `49.50 ms` | **`30.68 ms`** | **`-38.0%`** |
+| **`max_ms` spike batch** | `50.81 ms` | **`33.51 ms`** | **`-34.0%`** |
+
+- `bench_initial_build_and_queries`: `85` chunks sync initial build `109.27 ms` -> `91.27 ms`.
 
 ---
 

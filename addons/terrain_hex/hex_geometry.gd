@@ -136,7 +136,9 @@ var _material: StandardMaterial3D
 ## zone edits), and wholesale when it outgrows its cap so an ever-streaming
 ## world can't grow it without bound.
 var _height_memo := {}
+var _height_memo_warm := {}
 const _HEIGHT_MEMO_CAP := 65536
+const _HEIGHT_MEMO_HALF := 32768
 var _zone_target_cache := {}
 var _cp_scratch: Array[Vector3] = [
 	Vector3.ZERO, Vector3.ZERO, Vector3.ZERO,
@@ -168,6 +170,7 @@ func _on_gradient_resource_changed() -> void:
 ## zone-edit path), or the noise/params (the _rebuild paths).
 func _invalidate_heights() -> void:
 	_height_memo.clear()
+	_height_memo_warm.clear()
 	_zone_target_cache.clear()
 
 
@@ -187,10 +190,14 @@ func _ensure_noise() -> void:
 # =====================================================================
 
 ## Map a noise value (~[-1, 1]) to a discrete level in [-levels/2, levels/2].
-func quantize(value: float) -> int:
+static func quantize_value(value: float, num_levels: int) -> int:
 	var t := clampf(value, -0.999999, 0.999999)
-	var r := float(levels) / 2.0
-	return clampi(int(t * levels), int(-r), int(r))
+	var r := float(num_levels) / 2.0
+	return clampi(int(t * num_levels), int(-r), int(r))
+
+
+func quantize(value: float) -> int:
+	return quantize_value(value, levels)
 
 
 ## Discrete elevation level for ANY coordinate. This base implementation always
@@ -221,14 +228,20 @@ func cell_height(coord: Vector2i) -> float:
 	var cached = _height_memo.get(coord)
 	if cached != null:
 		return cached
+	cached = _height_memo_warm.get(coord)
+	if cached != null:
+		if _height_memo.size() < _HEIGHT_MEMO_HALF:
+			_height_memo[coord] = cached
+		return cached
 	var w := axial_to_world(coord.x, coord.y)
 	var h := _noise_height_at(w)
 	if not _zones.is_empty():
 		var bw := _zone_blend(w)
 		if bw > 0.0:
 			h = lerpf(h, _zone_target_at(_blend_zone, w), bw)
-	if _height_memo.size() >= _HEIGHT_MEMO_CAP:
-		_height_memo.clear()
+	if _height_memo.size() >= _HEIGHT_MEMO_HALF:
+		_height_memo_warm = _height_memo
+		_height_memo = {}
 	_height_memo[coord] = h
 	return h
 
@@ -248,9 +261,13 @@ func _noise_height_at(w: Vector2) -> float:
 
 
 ## Nearest discrete level to a continuous world-Y height (inverse of level*step).
+static func level_for_height_value(h: float, num_levels: int, step: float) -> int:
+	var r := float(num_levels) / 2.0
+	return clampi(roundi(h / step), int(-r), int(r))
+
+
 func level_for_height(h: float) -> int:
-	var r := float(levels) / 2.0
-	return clampi(roundi(h / step_height), int(-r), int(r))
+	return level_for_height_value(h, levels, step_height)
 
 
 # =====================================================================
@@ -540,8 +557,17 @@ func _macro_corner_height(p: Vector2i, k: int, L: Dictionary) -> float:
 	return (cell_height(p) + cell_height(p + na) + cell_height(p + nb)) / 3.0
 
 
-## Add one flat-shaded triangle to `buf`, orienting it so its normal agrees with ref.
-func _add_face(buf: _MeshBuf, col: Color, v0: Vector3, v1: Vector3, v2: Vector3, ref: Vector3) -> void:
+## Add one flat-shaded triangle to packed arrays, orienting it so its normal agrees with ref.
+static func add_face_static(
+	verts: PackedVector3Array,
+	normals: PackedVector3Array,
+	colors: PackedColorArray,
+	col: Color,
+	v0: Vector3,
+	v1: Vector3,
+	v2: Vector3,
+	ref: Vector3
+) -> void:
 	var nrm := (v1 - v0).cross(v2 - v0)
 	if nrm.dot(ref) < 0.0:
 		var tmp := v1
@@ -551,15 +577,20 @@ func _add_face(buf: _MeshBuf, col: Color, v0: Vector3, v1: Vector3, v2: Vector3,
 	# Godot treats CLOCKWISE winding as the front face, opposite the standard CCW
 	# the cross product assumes — emit reversed (v0, v2, v1) so the lit side is visible.
 	var unit_nrm := nrm.normalized()
-	buf.verts.push_back(v0)
-	buf.verts.push_back(v2)
-	buf.verts.push_back(v1)
-	buf.normals.push_back(unit_nrm)
-	buf.normals.push_back(unit_nrm)
-	buf.normals.push_back(unit_nrm)
-	buf.colors.push_back(col)
-	buf.colors.push_back(col)
-	buf.colors.push_back(col)
+	verts.push_back(v0)
+	verts.push_back(v2)
+	verts.push_back(v1)
+	normals.push_back(unit_nrm)
+	normals.push_back(unit_nrm)
+	normals.push_back(unit_nrm)
+	colors.push_back(col)
+	colors.push_back(col)
+	colors.push_back(col)
+
+
+## Add one flat-shaded triangle to `buf`, orienting it so its normal agrees with ref.
+func _add_face(buf: _MeshBuf, col: Color, v0: Vector3, v1: Vector3, v2: Vector3, ref: Vector3) -> void:
+	add_face_static(buf.verts, buf.normals, buf.colors, col, v0, v1, v2, ref)
 
 
 ## Overridable per-cell color seam. The default preserves the elevation ramp;
@@ -571,16 +602,21 @@ func cell_color(coord: Vector2i) -> Color:
 ## Color (vertex-color multiplier) for a cell's elevation level. Samples
 ## color_gradient at the level's normalized position [0, 1]; falls back to the
 ## built-in dark-green -> green -> tan ramp when no gradient is assigned.
-func _color_for_level(level: int) -> Color:
-	var t := _level_t(level)
-	if color_gradient != null:
-		return color_gradient.sample(t)
+static func color_for_level_value(level: int, num_levels: int, gradient: Gradient) -> Color:
+	var r := float(num_levels) / 2.0
+	var t := clampf((float(level) + r) / (2.0 * r), 0.0, 1.0) if r > 0.0 else 0.0
+	if gradient != null:
+		return gradient.sample(t)
 	var low := Color(0.05, 0.20, 0.05)
 	var mid := Color(0.22, 0.50, 0.16)
 	var high := Color(0.78, 0.70, 0.50)
 	if t < 0.5:
 		return low.lerp(mid, t * 2.0)
 	return mid.lerp(high, (t - 0.5) * 2.0)
+
+
+func _color_for_level(level: int) -> Color:
+	return color_for_level_value(level, levels, color_gradient)
 
 
 ## Normalize a discrete level to [0, 1] across the full elevation range

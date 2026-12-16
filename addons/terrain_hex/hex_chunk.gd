@@ -69,6 +69,45 @@ func setup(terrain: Node3D, center_cell: Vector2i, lod_level: int = 0) -> void:
 	rebake(terrain)
 
 
+## Populate this chunk directly from a pre-baked worker payload on the main thread.
+func setup_from_bake(terrain: Node3D, center_cell: Vector2i, lod_level: int, bake: Dictionary) -> void:
+	center = center_cell
+	lod = lod_level
+	name = "Chunk_%d_%d_L%d" % [center.x, center.y, lod]
+	var origin: Vector2 = terrain.axial_to_world(center.x, center.y)
+	position = Vector3(origin.x, -terrain.lod_y_sink * lod, origin.y)
+
+	if lod == 0:
+		levels_cache = bake["levels_cache"]
+
+	_mesh_instance = MeshInstance3D.new()
+	_mesh_instance.name = "Mesh"
+	add_child(_mesh_instance)
+
+	var verts: PackedVector3Array = bake["verts"]
+	var mesh := ArrayMesh.new()
+	if not verts.is_empty():
+		var arrays := []
+		arrays.resize(Mesh.ARRAY_MAX)
+		arrays[Mesh.ARRAY_VERTEX] = verts
+		arrays[Mesh.ARRAY_NORMAL] = bake["normals"]
+		arrays[Mesh.ARRAY_COLOR] = bake["colors"]
+		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	_mesh_instance.mesh = mesh
+	_mesh_instance.material_override = terrain.get_material()
+
+	if lod == 0 and terrain.generate_collision:
+		_ensure_collision_nodes(terrain)
+		var shape := ConcavePolygonShape3D.new()
+		if not verts.is_empty():
+			shape.set_faces(verts)
+		_collision.shape = shape
+
+	_measure(mesh)
+	var transforms: Array[Transform3D] = bake["tree_transforms"]
+	_apply_trees(terrain, transforms)
+
+
 func _ensure_collision_nodes(terrain: Node3D) -> void:
 	if _body == null:
 		_body = StaticBody3D.new()
@@ -156,7 +195,13 @@ func rebuild_trees(terrain: Node3D) -> void:
 	if lod != 0:
 		return
 	var transforms: Array[Transform3D] = terrain.tree_transforms_for_chunk(center)
-	if transforms.is_empty():
+	_apply_trees(terrain, transforms)
+
+
+func _apply_trees(terrain: Node3D, transforms: Array[Transform3D]) -> void:
+	if lod != 0:
+		return
+	if transforms.is_empty() or terrain.tree_mesh == null:
 		if _trees != null:
 			_trees.queue_free()
 			_trees = null
