@@ -8,6 +8,7 @@ extends Node3D
 const WfcMapScript := preload("wfc_map.gd")
 const WfcAdjacencyBuilderScript := preload("wfc_adjacency_builder.gd")
 
+signal regenerated
 signal chunk_completed(chunk_index: int)
 signal cells_changed(changes: Array)
 signal generation_completed(success: bool)
@@ -15,8 +16,16 @@ signal generation_completed(success: bool)
 ## Compiled WfcTileset (modules/prototypes + 6-face adjacency) used for WFC generation.
 @export var tileset: WfcTileset = null:
 	set(value):
+		if tileset == value:
+			return
+		if tileset != null and tileset.changed.is_connected(_on_tileset_changed):
+			tileset.changed.disconnect(_on_tileset_changed)
 		tileset = value
+		if tileset != null and not tileset.changed.is_connected(_on_tileset_changed):
+			tileset.changed.connect(_on_tileset_changed)
 		update_configuration_warnings()
+		if auto_regenerate and is_inside_tree():
+			regenerate()
 
 @export_group("Map & Chunks")
 ## Total grid dimensions (width X, height Y, depth Z) in cells.
@@ -47,20 +56,33 @@ signal generation_completed(success: bool)
 @export var use_worker_thread: bool = false
 ## Builds per-chunk ConcavePolygonShape3D StaticBody3D colliders after solving.
 @export var generate_collision: bool = true
+## Physics layers assigned to generated WFC chunk collision bodies.
+@export_flags_3d_physics var collision_layer: int = 1:
+	set(value):
+		collision_layer = value
+		_sync_collision_layers()
+## Physics layers scanned by generated WFC chunk collision bodies.
+@export_flags_3d_physics var collision_mask: int = 1:
+	set(value):
+		collision_mask = value
+		_sync_collision_layers()
 ## Displays translucent entropy indicator boxes over constrained uncollapsed cells in `live_mode`.
 @export var show_uncollapsed_preview: bool = true
 
 @export_group("Editor")
-## Click in the Inspector to run synchronous generation inside the Godot editor.
-@export var regenerate_in_editor: bool = false:
+## Automatically generates a WFC preview when opened in the Godot editor (heavy; opt-in).
+@export var preview_in_editor: bool = false
+## Automatically regenerates when `tileset` emits `changed` (heavy; opt-in).
+@export var auto_regenerate: bool = false
+## Click in the Inspector to run synchronous generation inside the editor or runtime.
+@export var regenerate_trigger: bool = false:
 	set(value):
-		if value:
-			regenerate_in_editor = false
-			if Engine.is_editor_hint():
-				if tileset == null:
-					push_warning("WfcTerrain: assign a WfcTileset before regenerating in editor.")
-				else:
-					generate(true)
+		regenerate_trigger = false
+		if value and is_inside_tree():
+			if tileset == null:
+				push_warning("WfcTerrain: assign a WfcTileset before regenerating.")
+			else:
+				generate(Engine.is_editor_hint())
 
 var _map = null
 var _visual_root: Node3D = null
@@ -75,10 +97,30 @@ var _last_elapsed_ms: float = 0.0
 
 
 func _ready() -> void:
+	if tileset != null and not tileset.changed.is_connected(_on_tileset_changed):
+		tileset.changed.connect(_on_tileset_changed)
 	if Engine.is_editor_hint():
+		if preview_in_editor and tileset != null:
+			generate(true)
 		return
 	if auto_generate and tileset != null:
 		generate()
+
+
+func _on_tileset_changed() -> void:
+	update_configuration_warnings()
+	if auto_regenerate and is_inside_tree() and tileset != null:
+		generate(Engine.is_editor_hint())
+
+
+func _sync_collision_layers() -> void:
+	if _visual_root == null or not is_instance_valid(_visual_root):
+		return
+	for child in _visual_root.get_children():
+		if child is StaticBody3D:
+			var body := child as StaticBody3D
+			body.collision_layer = collision_layer
+			body.collision_mask = collision_mask
 
 
 func _get_configuration_warnings() -> PackedStringArray:
@@ -152,6 +194,12 @@ func _process(_delta: float) -> void:
 		if generate_collision:
 			_build_collision_bodies()
 		generation_completed.emit(_map.failed_cells == 0)
+		regenerated.emit()
+
+
+## Rebuilds the WFC terrain using the current `tileset` and settings.
+func regenerate() -> void:
+	generate(Engine.is_editor_hint())
 
 
 ## Starts WFC generation. Pass `force_sync = true` (or call `generate_sync()`) to block
@@ -292,6 +340,7 @@ func _finalize_solved_map(ok: bool) -> void:
 		chunk_completed.emit(c_idx)
 
 	generation_completed.emit(ok)
+	regenerated.emit()
 
 
 func _ensure_visual_root() -> void:
@@ -400,6 +449,8 @@ func _build_collision_bodies() -> void:
 		col.shape = shape
 		var body := StaticBody3D.new()
 		body.name = "ChunkCollision_%d" % c_idx
+		body.collision_layer = collision_layer
+		body.collision_mask = collision_mask
 		body.add_child(col)
 		_visual_root.add_child(body)
 

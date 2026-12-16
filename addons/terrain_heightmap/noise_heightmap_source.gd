@@ -4,11 +4,26 @@ extends "heightmap_source.gd"
 ## Procedural heightmap source driven by a 2D Noise resource (FastNoiseLite).
 
 ## 2D Noise resource evaluated at `(x, z)` in terrain-local space.
-@export var noise: Noise = _create_default_noise()
+@export var noise: Noise = _create_default_noise():
+	set(value):
+		if noise == value:
+			return
+		noise = value
+		emit_changed()
 ## Base elevation added to all sampled heights.
-@export var base_height: float = 0.0
+@export var base_height: float = 0.0:
+	set(value):
+		if base_height == value:
+			return
+		base_height = value
+		emit_changed()
 ## Vertical scale applied to raw noise values (typically in [-1, 1]).
-@export var amplitude: float = 24.0
+@export var amplitude: float = 24.0:
+	set(value):
+		if amplitude == value:
+			return
+		amplitude = value
+		emit_changed()
 
 
 static func _create_default_noise() -> FastNoiseLite:

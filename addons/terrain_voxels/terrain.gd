@@ -1,6 +1,7 @@
+@tool
 extends Node3D
 class_name VoxelTerrain
-## Streams marching cubes terrain in chunks around one or more viewers.
+## Streams marching cubes terrain in chunks around a viewer (or optional extra viewers).
 ##
 ## Pipeline per chunk:
 ##   worker thread: density grid (VoxelDensitySource) + CPU collision faces if near a viewer
@@ -9,41 +10,78 @@ class_name VoxelTerrain
 ##
 ## Multiplayer: generation is deterministic from `settings`, so every peer builds the
 ## same terrain locally and nothing needs to be replicated beyond the settings/seed.
-## A dedicated server can set render_meshes = false and add each player as a viewer
-## to get collision only, with no GPU required.
+## A dedicated server can set render_meshes = false and add extra viewers via
+## `add_viewer()` to get collision only, with no GPU required.
 
-## Emitted when a mesh node is added for a chunk.
-signal chunk_meshed(key: Vector3i)
-## Emitted when a collision body is added for a chunk.
-signal chunk_collision_ready(key: Vector3i)
-## Emitted once while any viewer wants the chunk for rendering, as soon as its
-## result is ready. It may emit again after all viewers leave that range and return.
-## [param has_geometry] is false if the result has no mesh node.
-signal chunk_mesh_completed(key: Vector3i, has_geometry: bool)
-## Emitted once while any viewer wants the chunk for collision, as soon as its
-## result is ready. It may emit again after all viewers leave that range and return.
-## [param has_geometry] is false if the result has no collision body.
-signal chunk_collision_completed(key: Vector3i, has_geometry: bool)
+## Emitted when `regenerate()` completes resetting and reconfiguring terrain generation.
+signal regenerated
+## Emitted once when a wanted chunk's render build completes (with or without geometry).
+signal chunk_loaded(key: Vector3i, has_geometry: bool)
+## Emitted when a previously loaded chunk is freed/unloaded.
+signal chunk_unloaded(key: Vector3i)
+## Emitted once when a wanted chunk's collision build completes (with or without a collider body).
+signal chunk_collision_ready(key: Vector3i, has_geometry: bool)
 
 @export_group("Configuration")
 ## Enables or disables streaming/generation for this terrain node.
-@export var enabled: bool = true
+@export var enabled: bool = true:
+	set(value):
+		if enabled == value:
+			return
+		enabled = value
+		if is_inside_tree():
+			if _is_enabled() and not _streaming_stopped:
+				set_process(true)
+				if _generation_settings == null:
+					_configure_generation()
+			else:
+				set_process(false)
 ## Applied when the terrain enters the scene and when regenerate() is called.
-@export var settings: VoxelTerrainSettings
-## Nodes that chunks stream around. When empty, the active Camera3D is used.
-## Use add_viewer()/remove_viewer() for players that join at runtime.
-@export var viewers: Array[Node3D] = []
+@export var settings: VoxelTerrainSettings:
+	set(value):
+		if settings == value:
+			return
+		if settings != null and settings.changed.is_connected(_on_settings_changed):
+			settings.changed.disconnect(_on_settings_changed)
+		settings = value
+		if settings != null and not settings.changed.is_connected(_on_settings_changed):
+			settings.changed.connect(_on_settings_changed)
+		update_configuration_warnings()
+		if auto_regenerate and is_inside_tree():
+			regenerate()
+## Primary Node3D to stream chunks around. When null (and no extra viewers are registered),
+## automatically tracks the viewport's active Camera3D.
+@export var viewer: Node3D = null:
+	set(value):
+		if viewer == value:
+			return
+		viewer = value
+		update_configuration_warnings()
 
 @export_group("Rendering & Collision")
 ## Build visible meshes. Needs the Forward+ or Mobile renderer for the GPU path;
 ## falls back to slower CPU meshing otherwise.
 @export var render_meshes: bool = true
 ## Generate ConcavePolygonShape3D collision bodies around nearby viewers.
-@export var generate_collision: bool = true
+@export var generate_collision: bool = true:
+	set(value):
+		if generate_collision == value:
+			return
+		generate_collision = value
+		if not generate_collision:
+			for key in _chunks:
+				_free_collision(_chunks[key])
+			_collision_keys.clear()
 ## Physics layers assigned to generated StaticBody3D chunk colliders.
-@export_flags_3d_physics var collision_layer: int = 1
+@export_flags_3d_physics var collision_layer: int = 1:
+	set(value):
+		collision_layer = value
+		_sync_collision_layers()
 ## Physics layers scanned by generated StaticBody3D chunk colliders.
-@export_flags_3d_physics var collision_mask: int = 1
+@export_flags_3d_physics var collision_mask: int = 1:
+	set(value):
+		collision_mask = value
+		_sync_collision_layers()
 
 @export_group("Performance & GPU")
 ## Max density/collision jobs running on the WorkerThreadPool at once. 0 = cores - 1.
@@ -54,6 +92,29 @@ signal chunk_collision_completed(key: Vector3i, has_geometry: bool)
 @export_range(1, 8192, 1, "or_greater", "suffix:MiB") var gpu_buffer_budget_mib: int = VoxelMarchingCubesGPU.DEFAULT_BUFFER_BUDGET_MIB
 ## Maximum completed GPU meshes uploaded to the scene per frame.
 @export_range(1, 16) var gpu_mesh_uploads_per_frame: int = 2
+
+@export_group("Editor")
+## Streams terrain automatically inside the Godot editor when enabled (heavy; opt-in).
+@export var preview_in_editor: bool = false:
+	set(value):
+		if preview_in_editor == value:
+			return
+		preview_in_editor = value
+		if Engine.is_editor_hint() and is_inside_tree():
+			if preview_in_editor:
+				regenerate()
+			else:
+				for key in _chunks.keys():
+					_free_chunk(key)
+				set_process(false)
+## Automatically calls `regenerate()` when `settings` emits `changed` (heavy; opt-in).
+@export var auto_regenerate: bool = false
+## Click in the Inspector to rebuild voxel terrain inside the editor or at runtime.
+@export var regenerate_trigger: bool = false:
+	set(value):
+		regenerate_trigger = false
+		if value and is_inside_tree():
+			regenerate()
 
 class ChunkRequest:
 	var key: Vector3i
@@ -91,6 +152,7 @@ var _results_mutex := Mutex.new()
 var _last_viewer_cells: Array[Vector3i] = []
 var _mesh_keys: Dictionary[Vector3i, bool] = {}
 var _collision_keys: Dictionary[Vector3i, bool] = {}
+var _extra_viewers: Array[Node3D] = []
 ## Set by stop_streaming(); never cleared. A stopped terrain only drains in-flight work.
 var _streaming_stopped := false
 ## Spherical mode: cached may_contain_surface() answers per chunk key for the current
@@ -106,12 +168,39 @@ func _is_enabled() -> bool:
 	return enabled and generation_enabled()
 
 func _ready() -> void:
+	if settings != null and not settings.changed.is_connected(_on_settings_changed):
+		settings.changed.connect(_on_settings_changed)
+	if Engine.is_editor_hint() and not preview_in_editor:
+		set_process(false)
+		return
 	if not _is_enabled():
 		set_process(false)
 		return
 	_configure_generation()
-	if settings == null:
+	if settings == null and not Engine.is_editor_hint():
 		push_warning("VoxelTerrain has no settings; nothing will generate.")
+
+
+func _get_configuration_warnings() -> PackedStringArray:
+	var warnings := PackedStringArray()
+	if settings == null:
+		warnings.append("Assign a VoxelTerrainSettings resource.")
+	elif settings.density == null:
+		warnings.append("VoxelTerrainSettings.density is null; nothing will generate.")
+	return warnings
+
+
+func _on_settings_changed() -> void:
+	update_configuration_warnings()
+	if auto_regenerate and is_inside_tree():
+		regenerate()
+
+
+func _sync_collision_layers() -> void:
+	for chunk: Chunk in _chunks.values():
+		if chunk != null and chunk.body != null and is_instance_valid(chunk.body):
+			chunk.body.collision_layer = collision_layer
+			chunk.body.collision_mask = collision_mask
 
 func _configure_generation() -> void:
 	_generation_settings = null
@@ -168,13 +257,16 @@ func _process(_delta: float) -> void:
 	_start_jobs()
 	_dispatch_gpu()
 
-## Starts streaming around `node`, e.g. a player that just joined.
+## Registers an additional viewer Node3D for multi-viewer / dedicated-server streaming.
 func add_viewer(node: Node3D) -> void:
-	if node != null and node not in viewers:
-		viewers.append(node)
+	if node != null and node != viewer and node not in _extra_viewers:
+		_extra_viewers.append(node)
 
+## Unregisters a viewer (clears primary `viewer` if it matches or removes from extra viewers).
 func remove_viewer(node: Node3D) -> void:
-	viewers.erase(node)
+	if viewer == node:
+		viewer = null
+	_extra_viewers.erase(node)
 
 ## Drops all chunks and regenerates. Call after changing settings at runtime.
 func regenerate() -> void:
@@ -186,10 +278,11 @@ func regenerate() -> void:
 	_last_viewer_cells.clear()
 	_mesh_keys.clear()
 	_collision_keys.clear()
-	var active := _is_enabled() and not _streaming_stopped
+	var active := _is_enabled() and not _streaming_stopped and (not Engine.is_editor_hint() or preview_in_editor)
 	set_process(active)
-	if is_inside_tree() and active:
+	if is_inside_tree() and _is_enabled() and not _streaming_stopped:
 		_configure_generation()
+	regenerated.emit()
 
 ## Stops queueing new chunks so a release can drain without blocking. Does not free anything.
 ## Idempotent and permanent. Afterwards _process neither updates wanted keys nor starts
@@ -296,13 +389,27 @@ func chunk_origin(key: Vector3i) -> Vector3:
 		return Vector3.ZERO
 	return Vector3(key) * s.chunk_world_size()
 
+## Samples the active density field at `local_pos` in terrain-local space.
+func sample_density(local_pos: Vector3) -> float:
+	var s := _generation_settings if _generation_settings != null else settings
+	if s == null or s.density == null:
+		return 0.0
+	return s.density.sample(local_pos)
+
+
 # --- Streaming ---------------------------------------------------------------
 
 func _viewer_cells() -> Array[Vector3i]:
 	var cells: Array[Vector3i] = []
 	var spherical := _is_spherical()
 	var found_valid := false
-	for v in viewers:
+	if is_instance_valid(viewer) and viewer.is_inside_tree():
+		found_valid = true
+		var cell := world_to_chunk(to_local(viewer.global_position))
+		if not spherical:
+			cell.y = 0
+		cells.append(cell)
+	for v in _extra_viewers:
 		if is_instance_valid(v) and v.is_inside_tree():
 			found_valid = true
 			var cell := world_to_chunk(to_local(v.global_position))
@@ -310,7 +417,7 @@ func _viewer_cells() -> Array[Vector3i]:
 				cell.y = 0
 			if cell not in cells:
 				cells.append(cell)
-	if not found_valid:
+	if not found_valid and is_inside_tree() and not Engine.is_editor_hint():
 		var camera := get_viewport().get_camera_3d()
 		if camera != null:
 			var cell := world_to_chunk(to_local(camera.global_position))
@@ -583,12 +690,12 @@ func _upload_gpu_meshes() -> void:
 func _notify_completed(key: Vector3i, chunk: Chunk) -> void:
 	if _wants_collision(key) and (chunk.has_collision or chunk.empty) and not chunk.collision_completion_emitted:
 		chunk.collision_completion_emitted = true
-		chunk_collision_completed.emit(key, chunk.body != null)
+		chunk_collision_ready.emit(key, chunk.body != null)
 		if _chunks.get(key) != chunk:
 			return
 	if _wants_mesh(key) and (chunk.has_mesh or chunk.empty) and not chunk.mesh_completion_emitted:
 		chunk.mesh_completion_emitted = true
-		chunk_mesh_completed.emit(key, chunk.mesh != null)
+		chunk_loaded.emit(key, chunk.mesh != null)
 
 func _apply_mesh(key: Vector3i, chunk: Chunk, positions: PackedVector3Array, normals: PackedVector3Array) -> void:
 	if chunk.has_mesh:
@@ -611,7 +718,6 @@ func _apply_mesh(key: Vector3i, chunk: Chunk, positions: PackedVector3Array, nor
 	chunk.mesh.material_override = _generation_settings.material
 	chunk.mesh.position = chunk_origin(key)
 	add_child(chunk.mesh)
-	chunk_meshed.emit(key)
 
 func _apply_collision(key: Vector3i, chunk: Chunk, faces: PackedVector3Array) -> void:
 	chunk.has_collision = true
@@ -629,7 +735,6 @@ func _apply_collision(key: Vector3i, chunk: Chunk, faces: PackedVector3Array) ->
 	chunk.body.position = chunk_origin(key)
 	chunk.body.add_child(collider)
 	add_child(chunk.body)
-	chunk_collision_ready.emit(key)
 
 func _free_collision(chunk: Chunk) -> void:
 	if chunk.body:
@@ -640,7 +745,10 @@ func _free_collision(chunk: Chunk) -> void:
 
 func _free_chunk(key: Vector3i) -> void:
 	var chunk: Chunk = _chunks[key]
+	var was_loaded := chunk.mesh_completion_emitted or chunk.has_mesh
 	_free_collision(chunk)
 	if chunk.mesh:
 		chunk.mesh.queue_free()
 	_chunks.erase(key)
+	if was_loaded:
+		chunk_unloaded.emit(key)

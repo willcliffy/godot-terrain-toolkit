@@ -55,11 +55,11 @@ func _run() -> void:
 	settings.height_scale = 36.0
 	settings.world_uv_scale = 0.003
 	settings.heightmap = tex
-	settings.collision_enabled = false
 
 	var terrain := ClipmapTerrain.new()
 	terrain.settings = settings
 	terrain.viewer = camera
+	terrain.generate_collision = false
 	root.add_child(terrain)
 
 	if terrain.get_mesh() == null or terrain.get_mesh().get_surface_count() != 5:

@@ -1,12 +1,13 @@
 @tool
 extends EditorPlugin
-
-const TERRAIN_SCRIPT := preload("heightmap_terrain.gd")
+## Terrain Heightmap plugin entry point.
+## HeightmapTerrain, NoiseHeightmapSource, ImageHeightmapSource, and HeightmapSource
+## register globally via `class_name`.
 
 
 func _enter_tree() -> void:
-	add_custom_type("HeightmapTerrain", "Node3D", TERRAIN_SCRIPT, null)
+	pass
 
 
 func _exit_tree() -> void:
-	remove_custom_type("HeightmapTerrain")
+	pass

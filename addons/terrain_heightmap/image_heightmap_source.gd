@@ -30,13 +30,33 @@ enum WrapMode {
 		emit_changed()
 
 ## Horizontal footprint (width X, depth Z) of one heightmap tile centered at `(0, 0)`.
-@export var terrain_size: Vector2 = Vector2(100.0, 100.0)
+@export var terrain_size: Vector2 = Vector2(100.0, 100.0):
+	set(value):
+		if terrain_size == value:
+			return
+		terrain_size = value
+		emit_changed()
 ## Height added at pixel value 1.0 above `base_height`.
-@export var max_height: float = 20.0
+@export var max_height: float = 20.0:
+	set(value):
+		if max_height == value:
+			return
+		max_height = value
+		emit_changed()
 ## Elevation corresponding to pixel value 0.0.
-@export var base_height: float = 0.0
+@export var base_height: float = 0.0:
+	set(value):
+		if base_height == value:
+			return
+		base_height = value
+		emit_changed()
 ## Sampling behavior outside `[-terrain_size * 0.5, +terrain_size * 0.5]`.
-@export var wrap_mode: WrapMode = WrapMode.CLAMP
+@export var wrap_mode: WrapMode = WrapMode.CLAMP:
+	set(value):
+		if wrap_mode == value:
+			return
+		wrap_mode = value
+		emit_changed()
 
 var _cached_image: Image = null
 var _cached_heights: PackedFloat32Array = PackedFloat32Array()

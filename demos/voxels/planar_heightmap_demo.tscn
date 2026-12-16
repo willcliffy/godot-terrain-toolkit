@@ -83,10 +83,10 @@ far = 1500.0
 script = ExtResource("6_cam")
 move_speed = 36.0
 
-[node name="Terrain" type="Node3D" parent="." node_paths=PackedStringArray("viewers")]
+[node name="Terrain" type="Node3D" parent="." node_paths=PackedStringArray("viewer")]
 script = ExtResource("2_terrain")
 settings = SubResource("settings")
-viewers = [NodePath("../FlyCamera")]
+viewer = NodePath("../FlyCamera")
 generate_collision = false
 
 [node name="DemoHUD" type="CanvasLayer" parent="."]

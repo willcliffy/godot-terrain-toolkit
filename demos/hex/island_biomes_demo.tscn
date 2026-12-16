@@ -81,7 +81,7 @@ far = 2500.0
 script = ExtResource("4_cam")
 move_speed = 65.0
 
-[node name="IslandWorld" type="Node3D" parent="." node_paths=PackedStringArray("focus")]
+[node name="IslandWorld" type="Node3D" parent="." node_paths=PackedStringArray("viewer")]
 script = ExtResource("2_world")
 island_plan = SubResource("PlanRes")
 hex_size = 2.0
@@ -91,7 +91,7 @@ noise = SubResource("TerrainNoise")
 lod_distances = PackedFloat32Array(280, 440, 640)
 lod_y_sink = 0.25
 max_chunk_builds_per_frame = 4
-focus = NodePath("../FlyCamera")
+viewer = NodePath("../FlyCamera")
 tree_noise = SubResource("TreeNoise")
 tree_density = 0.36
 tree_scale_range = Vector2(0.85, 1.3)

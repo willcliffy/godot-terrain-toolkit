@@ -1,3 +1,4 @@
+@tool
 class_name VoxelPlanetDensity
 extends VoxelDensitySource
 ## Spherical density source: a closed planet of `radius` centred on the origin of
@@ -18,23 +19,66 @@ extends VoxelDensitySource
 ## to call from worker threads.
 
 ## Distance from the planet center to the base surface where surface noise is 0.
-@export var radius: float = 1000.0
+@export var radius: float = 1000.0:
+	set(value):
+		if radius == value:
+			return
+		radius = value
+		emit_changed()
 ## Noise sampled at `dir * radius` to displace the base surface. Null disables it.
-@export var surface_noise: Noise
+@export var surface_noise: Noise:
+	set(value):
+		if surface_noise == value:
+			return
+		surface_noise = value
+		emit_changed()
 ## Base-surface height change (in meters) per unit of surface noise.
-@export var surface_amplitude: float = 0.0
+@export var surface_amplitude: float = 0.0:
+	set(value):
+		if surface_amplitude == value:
+			return
+		surface_amplitude = value
+		emit_changed()
 ## 3D noise sampled at the planet-local point. Null, or a zero `detail_amplitude`,
 ## disables detail.
-@export var detail_noise: Noise
+@export var detail_noise: Noise:
+	set(value):
+		if detail_noise == value:
+			return
+		detail_noise = value
+		emit_changed()
 ## Density change per unit of detail noise.
-@export var detail_amplitude: float = 0.0
+@export var detail_amplitude: float = 0.0:
+	set(value):
+		if detail_amplitude == value:
+			return
+		detail_amplitude = value
+		emit_changed()
 ## Distance (in meters) over which the radial term changes density by 1. Must be > 0;
 ## other values are a configuration error (fill() returns no terrain and the bounds
 ## are unknown).
-@export var falloff: float = 1.0
+@export var falloff: float = 1.0:
+	set(value):
+		if falloff == value:
+			return
+		falloff = value
+		emit_changed()
 
 func snapshot() -> VoxelDensitySource:
 	return duplicate_deep(Resource.DEEP_DUPLICATE_ALL) as VoxelDensitySource
+
+func sample(local_pos: Vector3) -> float:
+	if not falloff > 0.0:
+		return 0.0
+	var r := local_pos.length()
+	var dir := local_pos / r if r > 0.0 else Vector3.UP
+	var base := radius
+	if surface_noise != null and surface_amplitude != 0.0:
+		base += surface_amplitude * surface_noise.get_noise_3dv(dir * radius)
+	var d := (base - r) / falloff
+	if _detail_enabled():
+		d += detail_amplitude * detail_noise.get_noise_3dv(local_pos)
+	return d
 
 ## Height of the base surface above `radius` in direction `dir` (need not be unit length).
 func surface_height(dir: Vector3) -> float:

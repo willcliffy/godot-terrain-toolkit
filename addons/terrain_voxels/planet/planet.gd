@@ -1,3 +1,4 @@
+@tool
 class_name VoxelPlanet
 extends Node3D
 ## A procedural planet with Far / Mid / Near LOD tiers.
@@ -15,6 +16,7 @@ extends Node3D
 ## 4. keeps ticking representations that are still releasing (near terrain),
 ## 5. pushes hide_center / hide_radius to the mid and near material instances.
 
+signal regenerated
 signal tier_changed(tier: StringName)
 
 const DVec3 := preload("dvec3.gd")
@@ -33,9 +35,9 @@ const LAYER_NEAR := 2
 const FAR_PROXY_RADIAL_SEGMENTS := 48
 const FAR_PROXY_RINGS := 24
 
-## Assigning a config (or the config emitting `changed`) invalidates any in-flight
-## mid build (token bump), drops the cached mid mesh and re-enters the tiers on the
-## next update_lod().
+@export_group("Configuration")
+## Assigning a config invalidates any in-flight mid build, drops the cached mid mesh,
+## and re-enters the tiers on the next update_lod().
 @export var config: VoxelPlanetConfig:
 	set = _set_config
 ## The near terrain's viewer. When null, the near tier is not ready unless a viewer is assigned.
@@ -47,7 +49,33 @@ const FAR_PROXY_RINGS := 24
 	set(value):
 		auto_update_lod = value
 		if is_inside_tree():
-			set_process(auto_update_lod)
+			set_process(auto_update_lod and (not Engine.is_editor_hint() or preview_in_editor))
+
+@export_group("Collision")
+## Enables near-terrain ConcavePolygonShape3D collision (applied in R3).
+@export var generate_collision: bool = false
+## Physics layers assigned to near-terrain collision bodies.
+@export_flags_3d_physics var collision_layer: int = 1
+## Physics layers scanned by near-terrain collision bodies.
+@export_flags_3d_physics var collision_mask: int = 1
+
+@export_group("Editor")
+## Updates planet LOD preview automatically inside the Godot editor when enabled (opt-in).
+@export var preview_in_editor: bool = false:
+	set(value):
+		preview_in_editor = value
+		if Engine.is_editor_hint() and is_inside_tree():
+			set_process(auto_update_lod and preview_in_editor)
+			if preview_in_editor and config != null:
+				regenerate()
+## Automatically rebuilds when `config` emits `changed` (heavy; opt-in).
+@export var auto_regenerate: bool = false
+## Click in the Inspector to rebuild planet tiers and geometry.
+@export var regenerate_trigger: bool = false:
+	set(value):
+		regenerate_trigger = false
+		if value and is_inside_tree():
+			regenerate()
 
 ## Diagnostics (read-only for callers; used by tests): mid builds started, applied, and
 ## discarded because their token was stale.
@@ -117,7 +145,19 @@ func _init() -> void:
 func _ready() -> void:
 	_ensure_nodes()
 	_push_world_to_planet()
+	if Engine.is_editor_hint() and not preview_in_editor:
+		set_process(false)
+		return
 	set_process(auto_update_lod)
+
+
+func _get_configuration_warnings() -> PackedStringArray:
+	var warnings := PackedStringArray()
+	if config == null:
+		warnings.append("Assign a VoxelPlanetConfig resource.")
+	elif config.falloff <= 0.0:
+		warnings.append("VoxelPlanetConfig.falloff must be > 0.")
+	return warnings
 
 func _process(_delta: float) -> void:
 	if not auto_update_lod or config == null:
@@ -356,12 +396,28 @@ func _apply_mid_mesh(job: MidBuildJob) -> void:
 func _set_config(value: VoxelPlanetConfig) -> void:
 	if value == config:
 		return
-	if config != null and config.changed.is_connected(_on_config_changed):
-		config.changed.disconnect(_on_config_changed)
+	if config != null and config.changed.is_connected(_on_config_resource_changed):
+		config.changed.disconnect(_on_config_resource_changed)
 	config = value
 	if config != null:
-		config.changed.connect(_on_config_changed)
+		config.changed.connect(_on_config_resource_changed)
+	update_configuration_warnings()
 	_on_config_changed()
+
+
+func _on_config_resource_changed() -> void:
+	update_configuration_warnings()
+	if auto_regenerate:
+		_on_config_changed()
+
+
+## Rebuilds planet density/tier configuration and emits `regenerated`.
+func regenerate() -> void:
+	_on_config_changed()
+	if config != null and is_inside_tree():
+		_ensure_nodes()
+		_reset_for_config()
+	regenerated.emit()
 
 func _on_config_changed() -> void:
 	_build_token += 1  # any in-flight build is now stale

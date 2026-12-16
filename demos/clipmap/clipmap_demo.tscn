@@ -52,7 +52,6 @@ height_scale = 48.0
 height_offset = -10.0
 world_uv_scale = 0.0022
 debug_lod_rings = false
-collision_enabled = true
 collision_radius_cells = 32
 collision_cell_size = 1.0
 
@@ -80,6 +79,7 @@ move_speed = 42.0
 script = ExtResource("2_terrain")
 settings = SubResource("settings")
 viewer = NodePath("../FlyCamera")
+generate_collision = true
 
 [node name="DemoHUD" type="CanvasLayer" parent="."]
 script = ExtResource("5_hud")

@@ -56,7 +56,7 @@ func enter(planet: Node3D) -> void:
 	_terrain.gpu_batch_size = cfg.gpu_batch_size
 	_terrain.gpu_buffer_budget_mib = cfg.gpu_buffer_budget_mib
 	_terrain.gpu_mesh_uploads_per_frame = cfg.gpu_mesh_uploads_per_frame
-	_terrain.add_viewer(planet.viewer)
+	_terrain.viewer = planet.viewer
 	planet.add_child(_terrain)
 	_state = State.ACTIVE
 
@@ -106,9 +106,8 @@ func _poll_release() -> void:
 # (an invalid viewer makes is_ready() false, which releases this tier).
 func _sync_viewer() -> void:
 	var v: Variant = _planet.viewer
-	if _viewer_valid(v) and not (_terrain.viewers.size() == 1 and _terrain.viewers[0] == v):
-		_terrain.viewers.clear()
-		_terrain.add_viewer(v)
+	if _viewer_valid(v) and _terrain.viewer != v:
+		_terrain.viewer = v
 
 static func _viewer_valid(v: Variant) -> bool:
 	return is_instance_valid(v) and (v as Node3D) != null and (v as Node3D).is_inside_tree()

@@ -62,7 +62,7 @@ func test_streaming_collision_and_smooth_toggle() -> void:
 	var pivot := Node3D.new()
 	terrain.add_child(pivot)
 	pivot.position = Vector3(5000, 0, 5000)
-	terrain.focus = pivot
+	terrain.viewer = pivot
 	terrain.max_chunk_builds_per_frame = 0
 	terrain.cache_budget_mb = 0
 	terrain._reconcile()

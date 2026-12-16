@@ -55,12 +55,6 @@ extends Resource
 		emit_changed()
 
 @export_group("Rolling Collision")
-## Enables a local HeightMapShape3D StaticBody3D centered near the active viewer.
-@export var collision_enabled: bool = true:
-	set(value):
-		collision_enabled = value
-		emit_changed()
-
 ## Half-extent in collision cells around the viewer (grid is 2 * radius + 1 samples per axis).
 @export_range(4, 128, 1) var collision_radius_cells: int = 32:
 	set(value):

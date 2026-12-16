@@ -158,6 +158,7 @@ func test_shell_radius() -> void:
 		if proven:
 			top = density.surface_radius_bounds(config.terrain_settings.iso_level).y
 		p.config = config
+		p.auto_regenerate = true
 		for height in [5.0, 500.0]:
 			config.atmosphere_height = height
 			config.emit_changed()

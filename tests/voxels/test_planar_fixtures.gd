@@ -11,17 +11,20 @@ func _check(path: String) -> void:
 	if terrain == null:
 		return
 	var count := [0]
-	terrain.chunk_meshed.connect(func(_k): count[0] += 1)
+	terrain.chunk_loaded.connect(func(_k: Vector3i, has_geo: bool):
+		if has_geo:
+			count[0] += 1
+	)
 	scene_root.add_child(inst)
 	var ok: bool = await wait_until(func(): return count[0] > 0, 30.0)
-	assert_true(ok, "chunk_meshed fired within 30s for " + path)
+	assert_true(ok, "chunk_loaded(has_geometry=true) fired within 30s for " + path)
 	var meshes := 0
 	for c in terrain.get_children():
 		if c is MeshInstance3D:
 			meshes += 1
 	assert_true(meshes > 0, "non-zero MeshInstance3D children for %s (got %d)" % [path, meshes])
 	var backend := terrain.meshing_backend()
-	print("  %s: %d chunk_meshed, %d MeshInstance3D, meshing backend %s" % [path, count[0], meshes, backend])
+	print("  %s: %d chunk_loaded, %d MeshInstance3D, meshing backend %s" % [path, count[0], meshes, backend])
 	# Headless runs have no rendering device, so they exercise the CPU fallback.
 	if DisplayServer.get_name() == "headless":
 		assert_eq(backend, "cpu", "headless meshing backend for " + path)

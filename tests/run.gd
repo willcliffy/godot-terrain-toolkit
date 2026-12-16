@@ -62,8 +62,8 @@ func _run_all() -> void:
 	for path in files:
 		var rel := path.trim_prefix("res://tests/")
 		var script := load(path) as GDScript
-		if script == null:
-			_fail("%s: failed to load GDScript" % rel)
+		if script == null or not script.can_instantiate():
+			_fail("%s: failed to load or compile GDScript" % rel)
 			continue
 		var methods: Array[String] = []
 		for m in script.get_script_method_list():

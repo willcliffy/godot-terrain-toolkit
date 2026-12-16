@@ -1,3 +1,4 @@
+@tool
 class_name WfcPrototype
 extends Resource
 ## Expanded, oriented WFC prototype generated from a WfcModule or loaded from JSON.

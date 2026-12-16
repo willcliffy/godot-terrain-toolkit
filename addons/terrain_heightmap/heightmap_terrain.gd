@@ -10,12 +10,12 @@ extends Node3D
 
 signal chunk_loaded(key: Vector2i)
 signal chunk_unloaded(key: Vector2i)
-signal terrain_regenerated
+signal regenerated
 
 enum Mode {
 	## Single configurable-resolution ArrayMesh covering a finite rectangle.
 	FINITE,
-	## Infinite/bounded chunked LOD streaming around `viewers` or active Camera3D.
+	## Infinite/bounded chunked LOD streaming around `viewer` / `_extra_viewers` or active Camera3D.
 	STREAMED,
 }
 
@@ -32,8 +32,16 @@ const HeightmapSourceScript := preload("heightmap_source.gd")
 ## Heightfield data source (NoiseHeightmapSource or ImageHeightmapSource).
 @export var source: HeightmapSourceScript = null:
 	set(value):
+		if source == value:
+			return
+		if source != null and source.changed.is_connected(_on_source_changed):
+			source.changed.disconnect(_on_source_changed)
 		source = value
+		if source != null and not source.changed.is_connected(_on_source_changed):
+			source.changed.connect(_on_source_changed)
 		update_configuration_warnings()
+		if auto_regenerate and is_inside_tree():
+			regenerate()
 ## Terrain generation mode: FINITE single mesh or STREAMED LOD chunks.
 @export var mode: Mode = Mode.STREAMED:
 	set(value):
@@ -64,8 +72,13 @@ const HeightmapSourceScript := preload("heightmap_source.gd")
 @export var finite_collision_type: FiniteCollisionType = FiniteCollisionType.HEIGHTMAP_SHAPE
 
 @export_group("Streamed LOD")
-## Nodes to stream chunks around. Falls back to active Camera3D or origin if empty.
-@export var viewers: Array[Node3D] = []
+## Primary Node3D to stream chunks around. Falls back to active Camera3D or origin if null.
+@export var viewer: Node3D = null:
+	set(value):
+		if viewer == value:
+			return
+		viewer = value
+		_reconcile_dirty = true
 ## World-space width/depth of each square streamed chunk.
 @export_range(4.0, 512.0, 1.0) var chunk_size: float = 48.0:
 	set(value):
@@ -139,8 +152,10 @@ const HeightmapSourceScript := preload("heightmap_source.gd")
 @export_group("Editor")
 ## Generate an initial preview when opened in the Godot editor.
 @export var preview_in_editor: bool = true
-## Continuously stream around editor viewport/viewers in editor when enabled.
+## Continuously stream around editor viewport/viewer in editor when enabled.
 @export var debug_stream_in_editor: bool = false
+## Automatically calls `regenerate()` when `source` emits `changed` (heavy for dense meshes; opt-in).
+@export var auto_regenerate: bool = false
 ## Inspector one-shot trigger to clear and rebuild terrain.
 @export var regenerate_trigger: bool = false:
 	set(value):
@@ -174,13 +189,21 @@ var _results: Array[Dictionary] = []    # completed payloads from worker threads
 var _results_mutex := Mutex.new()
 var _last_viewer_xzs: Array[Vector2] = []
 var _reconcile_dirty: bool = true
+var _extra_viewers: Array[Node3D] = []
 
 
 func _ready() -> void:
+	if source != null and not source.changed.is_connected(_on_source_changed):
+		source.changed.connect(_on_source_changed)
 	if Engine.is_editor_hint() and not preview_in_editor:
 		set_process(false)
 		return
 	regenerate()
+
+
+func _on_source_changed() -> void:
+	if auto_regenerate and is_inside_tree():
+		regenerate()
 
 
 func _exit_tree() -> void:
@@ -221,17 +244,23 @@ func _get_configuration_warnings() -> PackedStringArray:
 	return warnings
 
 
-## Adds a viewer Node3D for STREAMED mode chunk loading.
+## Registers an additional viewer Node3D for multi-viewer STREAMED mode chunk loading.
 func add_viewer(node: Node3D) -> void:
-	if node != null and node not in viewers:
-		viewers.append(node)
+	if node != null and node != viewer and node not in _extra_viewers:
+		_extra_viewers.append(node)
 		_reconcile_dirty = true
 
 
-## Removes a viewer Node3D from STREAMED mode tracking.
+## Unregisters a viewer Node3D from STREAMED mode tracking.
 func remove_viewer(node: Node3D) -> void:
-	if node in viewers:
-		viewers.erase(node)
+	var removed := false
+	if viewer == node:
+		viewer = null
+		removed = true
+	if node in _extra_viewers:
+		_extra_viewers.erase(node)
+		removed = true
+	if removed:
 		_reconcile_dirty = true
 
 
@@ -291,7 +320,7 @@ func regenerate() -> void:
 	if mode == Mode.FINITE:
 		set_process(false)
 		_build_finite()
-		terrain_regenerated.emit()
+		regenerated.emit()
 	else:
 		set_process(not Engine.is_editor_hint() or debug_stream_in_editor)
 		var viewer_xzs := _resolve_viewer_positions()
@@ -300,7 +329,7 @@ func regenerate() -> void:
 			_build_streamed_sync_preview()
 		else:
 			_dispatch_queued_jobs()
-		terrain_regenerated.emit()
+		regenerated.emit()
 
 
 func _clear_terrain() -> void:
@@ -452,10 +481,15 @@ func _build_streamed_sync_preview() -> void:
 
 func _resolve_viewer_positions() -> Array[Vector2]:
 	var out: Array[Vector2] = []
-	for v in viewers:
+	if is_instance_valid(viewer):
+		var local_v := to_local(viewer.global_position) if viewer.is_inside_tree() and is_inside_tree() else viewer.position
+		out.append(Vector2(local_v.x, local_v.z))
+	for v in _extra_viewers:
 		if is_instance_valid(v):
 			var local := to_local(v.global_position) if v.is_inside_tree() and is_inside_tree() else v.position
-			out.append(Vector2(local.x, local.z))
+			var xz := Vector2(local.x, local.z)
+			if xz not in out:
+				out.append(xz)
 	if out.is_empty() and is_inside_tree():
 		var vp := get_viewport()
 		if vp != null:

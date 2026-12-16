@@ -8,17 +8,38 @@ const WfcPrototypeScript := preload("wfc_prototype.gd")
 const WfcAdjacencyBuilderScript := preload("wfc_adjacency_builder.gd")
 
 ## World-space dimensions of one WFC grid cell (width X, height Y, depth Z).
-@export var cell_size: Vector3 = Vector3(2.0, 2.0, 2.0)
+@export var cell_size: Vector3 = Vector3(2.0, 2.0, 2.0):
+	set(value):
+		if cell_size == value:
+			return
+		cell_size = value
+		emit_changed()
 ## Authored WfcModule resources compiled into `prototypes` via `rebuild_from_modules()`.
-@export var modules: Array[WfcModule] = []
+@export var modules: Array[WfcModule] = []:
+	set(value):
+		modules = value
+		emit_changed()
 ## Compiled oriented WfcPrototype entries consumed by WfcTerrain at runtime.
-@export var prototypes: Array[WfcPrototype] = []
+@export var prototypes: Array[WfcPrototype] = []:
+	set(value):
+		prototypes = value
+		emit_changed()
 
 @export_group("Boundary Capping")
 ## When true, cells on the top layer (y == map_size.y - 1) must allow an empty prototype above.
-@export var cap_top_with_empty: bool = false
+@export var cap_top_with_empty: bool = false:
+	set(value):
+		if cap_top_with_empty == value:
+			return
+		cap_top_with_empty = value
+		emit_changed()
 ## When true, cells on the bottom layer (y == 0) must allow an empty prototype below.
-@export var cap_bottom_with_empty: bool = false
+@export var cap_bottom_with_empty: bool = false:
+	set(value):
+		if cap_bottom_with_empty == value:
+			return
+		cap_bottom_with_empty = value
+		emit_changed()
 
 @export_group("Editor Tools")
 ## Click in the Inspector to rebuild `prototypes` and adjacency rules from `modules`.

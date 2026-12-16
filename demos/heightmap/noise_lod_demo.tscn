@@ -80,12 +80,12 @@ far = 1600.0
 script = ExtResource("5_cam")
 move_speed = 42.0
 
-[node name="HeightmapTerrain" type="Node3D" parent="." node_paths=PackedStringArray("viewers")]
+[node name="HeightmapTerrain" type="Node3D" parent="." node_paths=PackedStringArray("viewer")]
 script = ExtResource("2_terrain")
 source = SubResource("NoiseSource")
 mode = 1
 material = SubResource("SlopeMat")
-viewers = [NodePath("../FlyCamera")]
+viewer = NodePath("../FlyCamera")
 chunk_size = 48.0
 load_radius = 360.0
 unload_radius = 440.0

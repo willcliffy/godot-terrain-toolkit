@@ -45,6 +45,15 @@ const DEFAULT_SHADER := preload("clipmap.gdshader")
 		_sync_material()
 
 @export_group("Collision")
+## Enables a rolling HeightMapShape3D StaticBody3D centered around the active viewer.
+@export var generate_collision: bool = true:
+	set(value):
+		if generate_collision == value:
+			return
+		generate_collision = value
+		_collision_dirty = true
+		if not generate_collision:
+			_clear_collision()
 ## Physics layers assigned to the rolling HeightMapShape3D collision body.
 @export_flags_3d_physics var collision_layer: int = 1:
 	set(value):
@@ -58,6 +67,26 @@ const DEFAULT_SHADER := preload("clipmap.gdshader")
 		collision_mask = value
 		if _collision_body != null:
 			_collision_body.collision_mask = collision_mask
+
+@export_group("Editor")
+## Generates initial clipmap mesh/material preview when opened in the Godot editor.
+@export var preview_in_editor: bool = true:
+	set(value):
+		if preview_in_editor == value:
+			return
+		preview_in_editor = value
+		if Engine.is_editor_hint() and is_inside_tree():
+			set_process(preview_in_editor)
+			if preview_in_editor:
+				regenerate()
+## Automatically updates mesh, shader uniforms, and collision when `settings` emits `changed`.
+@export var auto_regenerate: bool = true
+## Inspector one-shot trigger to rebuild mesh, heightmap cache, and collision.
+@export var regenerate_trigger: bool = false:
+	set(value):
+		regenerate_trigger = false
+		if value and is_inside_tree():
+			regenerate()
 
 var _mesh_instance: MeshInstance3D
 var _mesh: ArrayMesh
@@ -94,6 +123,9 @@ func _ready() -> void:
 	_ensure_nodes()
 	if settings != null and not settings.changed.is_connected(_on_settings_changed):
 		settings.changed.connect(_on_settings_changed)
+	if Engine.is_editor_hint() and not preview_in_editor:
+		set_process(false)
+		return
 	regenerate()
 
 
@@ -152,7 +184,7 @@ func update_clipmap(force_collision: bool = false) -> void:
 			mat.set_shader_parameter("world_offset", world_offset)
 
 	var s := _active_settings()
-	if s.collision_enabled:
+	if generate_collision:
 		var cs := maxf(0.1, s.collision_cell_size)
 		var desired_center := Vector2(snappedf(target_world.x, cs), snappedf(target_world.z, cs))
 		var threshold := maxf(cs * 2.0, float(s.collision_radius_cells) * cs * 0.25)
@@ -478,6 +510,9 @@ func _invalidate_all() -> void:
 
 
 func _on_settings_changed() -> void:
+	update_configuration_warnings()
+	if not auto_regenerate:
+		return
 	var s := _active_settings()
 	var required_margin := _required_height_margin(s)
 	if (
@@ -494,7 +529,7 @@ func _on_settings_changed() -> void:
 		s.height_scale,
 		s.height_offset,
 		s.world_uv_scale,
-		s.collision_enabled,
+		generate_collision,
 		s.collision_radius_cells,
 		s.collision_cell_size,
 		tex,
@@ -503,8 +538,7 @@ func _on_settings_changed() -> void:
 		_last_collision_params = collision_params
 		_collision_dirty = true
 	_sync_material()
-	update_configuration_warnings()
-	if Engine.is_editor_hint() and is_inside_tree():
+	if Engine.is_editor_hint() and is_inside_tree() and preview_in_editor:
 		update_clipmap(_collision_dirty)
 
 

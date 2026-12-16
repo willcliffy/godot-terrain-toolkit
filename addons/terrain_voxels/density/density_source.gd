@@ -1,3 +1,4 @@
+@tool
 @abstract
 extends Resource
 class_name VoxelDensitySource
@@ -15,6 +16,11 @@ class_name VoxelDensitySource
 ## May return an empty array when the region provably contains no surface
 ## (entirely solid or entirely air), which lets the chunk be skipped.
 @abstract func fill(origin: Vector3, spacing: float, dims: Vector3i, iso_level: float) -> PackedFloat32Array
+
+## Point-samples density at a single terrain-local coordinate `local_pos`.
+func sample(local_pos: Vector3) -> float:
+	var buf := fill(local_pos, 1.0, Vector3i.ONE, 0.0)
+	return buf[0] if not buf.is_empty() else 0.0
 
 ## Captures the density field for a generation on the main thread. Custom sources
 ## that can change at runtime must override this to return an independent copy

@@ -84,7 +84,7 @@ func _run() -> void:
 		camera.position.y = -20.0
 		var terrain := instance.get_node("Terrain") as VoxelTerrain
 		var completed: Array[bool] = []
-		terrain.chunk_mesh_completed.connect(func(_key: Vector3i, geometry: bool): completed.append(geometry))
+		terrain.chunk_loaded.connect(func(_key: Vector3i, geometry: bool): completed.append(geometry))
 		var fix_deadline := Time.get_ticks_msec() + 30000
 		while not completed.has(true) and Time.get_ticks_msec() < fix_deadline:
 			await process_frame

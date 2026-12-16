@@ -6,7 +6,6 @@ func test_quantized_snapping_invariance() -> void:
 	settings.grid_resolution = 32
 	settings.ring_count = 4
 	settings.base_cell_size = 1.0
-	settings.collision_enabled = false
 
 	var viewer := Node3D.new()
 	viewer.position = Vector3(0.5, 10.0, -1.2)
@@ -15,6 +14,7 @@ func test_quantized_snapping_invariance() -> void:
 	var terrain := ClipmapTerrain.new()
 	terrain.settings = settings
 	terrain.viewer = viewer
+	terrain.generate_collision = false
 	scene_root.add_child(terrain)
 
 	assert_near(terrain.get_snap_step(), 8.0, 1e-4, "coarsest step = 1 * 2^3 = 8.0")
@@ -57,10 +57,10 @@ func test_surface_height_determinism_and_accuracy() -> void:
 	settings.height_scale = 20.0
 	settings.height_offset = 5.0
 	settings.world_uv_scale = 0.02
-	settings.collision_enabled = false
 
 	var terrain := ClipmapTerrain.new()
 	terrain.settings = settings
+	terrain.generate_collision = false
 	scene_root.add_child(terrain)
 
 	# Exact texel center (ix=3, iy=5) -> u = 3.5 / 16, v = 5.5 / 16
@@ -105,7 +105,6 @@ func test_rolling_heightmap_collision_alignment() -> void:
 	settings.height_scale = 24.0
 	settings.height_offset = -4.0
 	settings.world_uv_scale = 0.004
-	settings.collision_enabled = true
 	settings.collision_radius_cells = 16
 	settings.collision_cell_size = 1.0
 
@@ -116,7 +115,11 @@ func test_rolling_heightmap_collision_alignment() -> void:
 	var terrain := ClipmapTerrain.new()
 	terrain.settings = settings
 	terrain.viewer = viewer
+	terrain.generate_collision = true
+	var regen_count := [0]
+	terrain.regenerated.connect(func(): regen_count[0] += 1)
 	scene_root.add_child(terrain)
+	assert_true(regen_count[0] >= 1, "ClipmapTerrain emitted regenerated on ready")
 
 	await tree.physics_frame
 	await tree.physics_frame
@@ -171,3 +174,7 @@ func test_rolling_heightmap_collision_alignment() -> void:
 	if not far_hit.is_empty():
 		var far_y: float = (far_hit["position"] as Vector3).y
 		assert_near(far_y, terrain.surface_height(123.5, -76.25), 0.35, "recentered raycast matches surface_height")
+
+	# Disabling generate_collision clears shape cleanly
+	terrain.generate_collision = false
+	assert_eq(cs.shape, null, "disabling generate_collision clears HeightMapShape3D")

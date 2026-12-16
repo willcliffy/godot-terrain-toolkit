@@ -20,8 +20,8 @@ streaming_shape = 0
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 30, 0)
 current = true
 
-[node name="Terrain" type="Node3D" parent="." node_paths=PackedStringArray("viewers")]
+[node name="Terrain" type="Node3D" parent="." node_paths=PackedStringArray("viewer")]
 script = ExtResource("1")
 settings = SubResource("settings")
-viewers = [NodePath("../Camera")]
+viewer = NodePath("../Camera")
 generate_collision = false

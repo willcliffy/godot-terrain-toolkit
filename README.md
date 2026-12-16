@@ -100,6 +100,7 @@ Verify that any addon remains 100% isolated and drop-in ready:
 
 - [`docs/architecture.md`](docs/architecture.md) — Toolkit architecture, addon isolation rules, and shared patterns.
 - [`docs/REVIEW_AND_FOLLOWUPS.md`](docs/REVIEW_AND_FOLLOWUPS.md) — Code review summary, consistency matrix, and follow-up design decisions.
-- [`docs/PLAN.md`](docs/PLAN.md) — Milestone plan and completion tracker.
+- [`docs/REFACTOR_PLAN.md`](docs/REFACTOR_PLAN.md) — Post-M7 refactor plan (API/signal standardization, perf upgrades, and polish).
+- [`docs/PLAN.md`](docs/PLAN.md) — Initial M0–M7 milestone plan and completion tracker.
 - [`docs/DISCOVERY.md`](docs/DISCOVERY.md) — Source repository inventory and provenance record.
 - [`LICENSE`](LICENSE) — MIT License.

@@ -1,29 +1,100 @@
+@tool
 class_name WfcModule
 extends Resource
 ## Authoring unit for 3D Wave Function Collapse.
 ## Defines a modular mesh or scene, its spawn weight, Y-rotation allowance,
 ## 6-face socket tags, and vertical boundary constraints.
 
-@export var id: String = ""
-@export var mesh: Mesh = null
-@export var scene: PackedScene = null
-@export_range(0.001, 1000.0, 0.01) var weight: float = 1.0
-@export var allow_rotations: bool = true
-@export var is_empty: bool = false
+@export var id: String = "":
+	set(value):
+		if id == value:
+			return
+		id = value
+		emit_changed()
+@export var mesh: Mesh = null:
+	set(value):
+		if mesh == value:
+			return
+		mesh = value
+		emit_changed()
+@export var scene: PackedScene = null:
+	set(value):
+		if scene == value:
+			return
+		scene = value
+		emit_changed()
+@export_range(0.001, 1000.0, 0.01) var weight: float = 1.0:
+	set(value):
+		if weight == value:
+			return
+		weight = value
+		emit_changed()
+@export var allow_rotations: bool = true:
+	set(value):
+		if allow_rotations == value:
+			return
+		allow_rotations = value
+		emit_changed()
+@export var is_empty: bool = false:
+	set(value):
+		if is_empty == value:
+			return
+		is_empty = value
+		emit_changed()
 
 @export_group("Face Sockets")
-@export var pos_x: String = ""
-@export var neg_x: String = ""
-@export var pos_y: String = ""
-@export var neg_y: String = ""
-@export var pos_z: String = ""
-@export var neg_z: String = ""
+@export var pos_x: String = "":
+	set(value):
+		if pos_x == value:
+			return
+		pos_x = value
+		emit_changed()
+@export var neg_x: String = "":
+	set(value):
+		if neg_x == value:
+			return
+		neg_x = value
+		emit_changed()
+@export var pos_y: String = "":
+	set(value):
+		if pos_y == value:
+			return
+		pos_y = value
+		emit_changed()
+@export var neg_y: String = "":
+	set(value):
+		if neg_y == value:
+			return
+		neg_y = value
+		emit_changed()
+@export var pos_z: String = "":
+	set(value):
+		if pos_z == value:
+			return
+		pos_z = value
+		emit_changed()
+@export var neg_z: String = "":
+	set(value):
+		if neg_z == value:
+			return
+		neg_z = value
+		emit_changed()
 
 @export_group("Boundary Constraints")
 ## Allowed values: "", "top", "bottom", "ground"
-@export var constrain_to: String = ""
+@export var constrain_to: String = "":
+	set(value):
+		if constrain_to == value:
+			return
+		constrain_to = value
+		emit_changed()
 ## Allowed values: "", "top", "bottom", "ground"
-@export var constrain_from: String = ""
+@export var constrain_from: String = "":
+	set(value):
+		if constrain_from == value:
+			return
+		constrain_from = value
+		emit_changed()
 
 
 func get_face_tag(dir_idx: int) -> String:

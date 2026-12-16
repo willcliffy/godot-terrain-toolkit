@@ -9,7 +9,7 @@ var _frames := 0
 
 
 func _ready() -> void:
-	terrain.chunk_mesh_completed.connect(func(_k: Vector3i, _has_geo: bool) -> void:
+	terrain.chunk_loaded.connect(func(_k: Vector3i, _has_geo: bool) -> void:
 		_chunks_completed += 1
 	)
 	if camera.has_method("look_at_target"):

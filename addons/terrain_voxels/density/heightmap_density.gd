@@ -1,13 +1,29 @@
+@tool
 extends VoxelDensitySource
 class_name VoxelHeightmapDensity
 ## A 2D noise heightmap: solid below the surface, air above it. No overhangs or caves.
 
 ## 2D Noise resource evaluated at `(x, z)` in world space.
-@export var noise: Noise = FastNoiseLite.new()
+@export var noise: Noise = FastNoiseLite.new():
+	set(value):
+		if noise == value:
+			return
+		noise = value
+		emit_changed()
 ## World-space height of a noise value of 0.
-@export var base_height: float = 0.0
+@export var base_height: float = 0.0:
+	set(value):
+		if base_height == value:
+			return
+		base_height = value
+		emit_changed()
 ## World-space height change per unit of noise.
-@export var amplitude: float = 16.0
+@export var amplitude: float = 16.0:
+	set(value):
+		if amplitude == value:
+			return
+		amplitude = value
+		emit_changed()
 
 func snapshot() -> VoxelDensitySource:
 	return duplicate_deep(Resource.DEEP_DUPLICATE_ALL) as VoxelDensitySource
@@ -16,6 +32,9 @@ func height_at(x: float, z: float) -> float:
 	if noise == null:
 		return base_height
 	return base_height + amplitude * noise.get_noise_2d(x, z)
+
+func sample(local_pos: Vector3) -> float:
+	return height_at(local_pos.x, local_pos.z) - local_pos.y
 
 func _has_unit_noise_bound() -> bool:
 	return VoxelDensitySource.has_unit_noise_bound(noise)

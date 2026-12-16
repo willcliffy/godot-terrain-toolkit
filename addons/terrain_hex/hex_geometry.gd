@@ -46,7 +46,11 @@ extends "hex_lattice.gd"
 	set(value):
 		if value == noise:
 			return
+		if noise != null and noise.changed.is_connected(_on_noise_resource_changed):
+			noise.changed.disconnect(_on_noise_resource_changed)
 		noise = value
+		if noise != null and not noise.changed.is_connected(_on_noise_resource_changed):
+			noise.changed.connect(_on_noise_resource_changed)
 		_invalidate_heights()
 		if is_inside_tree():
 			_rebuild()
@@ -64,7 +68,13 @@ extends "hex_lattice.gd"
 ## no texture is set). When null, the built-in dark-green->tan ramp is used.
 @export var color_gradient: Gradient:
 	set(value):
+		if value == color_gradient:
+			return
+		if color_gradient != null and color_gradient.changed.is_connected(_on_gradient_resource_changed):
+			color_gradient.changed.disconnect(_on_gradient_resource_changed)
 		color_gradient = value
+		if color_gradient != null and not color_gradient.changed.is_connected(_on_gradient_resource_changed):
+			color_gradient.changed.connect(_on_gradient_resource_changed)
 		if is_inside_tree():
 			_rebuild_resident_meshes()
 ## Triplanar tiling for ground_texture, in UV repeats per world unit. Material-
@@ -142,6 +152,14 @@ class _MeshBuf:
 
 ## Streaming hook implemented by hex_terrain.gd; no-op here (see _rebuild).
 func _rebuild_resident_meshes() -> void:
+	pass
+
+
+func _on_noise_resource_changed() -> void:
+	pass
+
+
+func _on_gradient_resource_changed() -> void:
 	pass
 
 

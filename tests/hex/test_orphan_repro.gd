@@ -34,7 +34,7 @@ func test_double_rebuild_coalesces_and_unloads_cleanly() -> void:
 	var pivot := Node3D.new()
 	terrain.add_child(pivot)
 	pivot.position = Vector3(50000, 0, 50000)
-	terrain.focus = pivot
+	terrain.viewer = pivot
 	terrain.max_chunk_builds_per_frame = 0
 	terrain.cache_budget_mb = 0
 	terrain._reconcile()

@@ -355,6 +355,7 @@ func _stale_case(mode: String) -> void:
 			st.fired = true
 			match mode:
 				"emit":
+					p.auto_regenerate = true
 					p.config.surface_amplitude = AMPLITUDE + 1.0
 					p.config.emit_changed()
 				"assign":
@@ -456,7 +457,7 @@ func test_hidden_radius_never_exceeds_covered() -> void:
 		var t := p.near_terrain()
 		if t != null and jobs.hooked != t:
 			jobs.hooked = t
-			t.chunk_mesh_completed.connect(func(_k, _g): jobs.count += 1)
+			t.chunk_loaded.connect(func(_k, _g): jobs.count += 1)
 		check.call()
 	var mover := FlightMover.new()
 	mover.host = w.host

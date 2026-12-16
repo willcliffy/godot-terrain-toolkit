@@ -14,6 +14,10 @@ extends "hex_geometry.gd"
 
 const ChunkScript := preload("hex_chunk.gd")
 
+signal regenerated
+signal chunk_loaded(key: Vector3i)
+signal chunk_unloaded(key: Vector3i)
+
 @export_group("Streaming")
 ## Single-LOD mode only: keep chunks whose center is within this world distance.
 @export var load_radius := 150.0
@@ -21,12 +25,17 @@ const ChunkScript := preload("hex_chunk.gd")
 @export var unload_radius := 250.0
 ## Generation budget per frame in runtime streaming.
 @export var max_chunk_builds_per_frame := 2
-## Window centers on this Node3D; null = world origin.
-@export var focus: Node3D
+## Node3D to center streaming around. Falls back to active Camera3D at runtime when null.
+@export var viewer: Node3D:
+	set(value):
+		if viewer == value:
+			return
+		viewer = value
+		update_configuration_warnings()
 
 ## LRU retention budget (in megabytes) for chunks that have left the wanted set.
 ## Instead of being freed, an unloaded chunk is PARKED — its baked mesh + collision
-## kept alive but hidden — so a focus that swings back revives it in a single frame
+## kept alive but hidden — so a viewer that swings back revives it in a single frame
 ## (no recache, no rebake, no new trimesh) rather than regenerating it and flashing
 ## a gap. Least-recently-used parked chunks are truly freed once this is exceeded.
 ## 0 disables retention: chunks are freed the instant they unload (original behavior).
@@ -35,13 +44,36 @@ const ChunkScript := preload("hex_chunk.gd")
 		cache_budget_mb = maxi(value, 0)
 		_enforce_cache_budget()
 
-## Inspector "button": tick this to rebuild the terrain in the editor. It snaps
-## back to false immediately, behaving like a one-shot action.
-@export var regenerate_in_editor := false:
+@export_group("Collision")
+## Generate ConcavePolygonShape3D StaticBody3D colliders on LOD 0 chunks.
+@export var generate_collision: bool = true:
 	set(value):
-		regenerate_in_editor = false
+		if generate_collision == value:
+			return
+		generate_collision = value
+		_sync_chunk_collision()
+## Physics layers assigned to generated LOD 0 StaticBody3D chunk colliders.
+@export_flags_3d_physics var collision_layer: int = 1:
+	set(value):
+		collision_layer = value
+		_sync_chunk_collision()
+## Physics layers scanned by generated LOD 0 StaticBody3D chunk colliders.
+@export_flags_3d_physics var collision_mask: int = 1:
+	set(value):
+		collision_mask = value
+		_sync_chunk_collision()
+
+@export_group("Editor")
+## Generate initial editor preview when opened in the Godot editor.
+@export var preview_in_editor: bool = true
+## Automatically rebuild when `noise` or `color_gradient` emits `changed`.
+@export var auto_regenerate: bool = false
+## Inspector one-shot trigger to rebuild terrain in editor or runtime.
+@export var regenerate_trigger := false:
+	set(value):
+		regenerate_trigger = false
 		if value and is_inside_tree():
-			_rebuild()
+			regenerate()
 
 @export_group("Trees")
 ## Mesh instanced (multimeshed) per placed tree. Null disables tree placement
@@ -134,24 +166,26 @@ func _ready() -> void:
 	# regions so later edits know the footprint they must un-apply.
 	_snapshot_zone_regions()
 	if Engine.is_editor_hint():
-		# Static editor preview: fill the load disc once around the focus.
-		_rebuild()
+		if preview_in_editor:
+			_rebuild()
+		else:
+			set_process(false)
 	else:
 		_ensure_noise()
-		# Debug convenience: with no focus assigned, fly the active camera so
+		# Debug convenience: with no viewer assigned, fly the active camera so
 		# streaming can be exercised with WASD.
-		if debug_focus_wasd and focus == null:
-			focus = get_viewport().get_camera_3d()
+		if debug_focus_wasd and viewer == null:
+			viewer = get_viewport().get_camera_3d()
 		if debug_surface_marker:
 			_make_surface_marker()
 		_reconcile()
 
 
 func _process(delta: float) -> void:
-	# No streaming churn in the editor — the regenerate button drives previews.
+	# No streaming churn in the editor — the regenerate trigger drives previews.
 	if !debug_stream_in_editor and Engine.is_editor_hint():
 		return
-	if debug_focus_wasd and focus != null:
+	if debug_focus_wasd and viewer != null:
 		_drive_focus(delta)
 	_reconcile()
 	if _marker != null:
@@ -167,7 +201,7 @@ func _unhandled_input(event: InputEvent) -> void:
 		smooth = not smooth
 
 
-## Dev aid: WASD-fly the focus on the XZ plane.
+## Dev aid: WASD-fly the viewer on the XZ plane.
 func _drive_focus(delta: float) -> void:
 	var dir := Vector3.ZERO
 	if Input.is_physical_key_pressed(KEY_W):
@@ -179,7 +213,7 @@ func _drive_focus(delta: float) -> void:
 	if Input.is_physical_key_pressed(KEY_D):
 		dir.x += 1.0
 	if dir != Vector3.ZERO:
-		focus.global_position += dir.normalized() * debug_focus_speed * delta
+		viewer.global_position += dir.normalized() * debug_focus_speed * delta
 
 
 # =====================================================================
@@ -192,16 +226,48 @@ func _get_configuration_warnings() -> PackedStringArray:
 	var warnings := PackedStringArray()
 	if lod_distances.is_empty() and unload_radius <= load_radius:
 		warnings.append("Single-LOD mode: unload_radius should be > load_radius for streaming hysteresis.")
-	if focus == null:
-		warnings.append("focus is unset; streaming centers at world origin.")
+	if viewer == null:
+		warnings.append("viewer is unset; runtime tracks active Camera3D while editor centers at world origin.")
 	return warnings
 
-## The focus point on the XZ plane, as (x, z) (origin when focus is unset).
+## The viewer point on the XZ plane, as (x, z) (active Camera3D or origin when unset).
 func _focus_world() -> Vector2:
-	if focus != null:
-		var fp := focus.global_position
+	if is_instance_valid(viewer):
+		var fp := viewer.global_position if viewer.is_inside_tree() else viewer.position
 		return Vector2(fp.x, fp.z)
+	if is_inside_tree() and not Engine.is_editor_hint():
+		var vp := get_viewport()
+		if vp != null:
+			var cam := vp.get_camera_3d()
+			if is_instance_valid(cam):
+				return Vector2(cam.global_position.x, cam.global_position.z)
 	return Vector2.ZERO
+
+
+## Queues a full rebuild of the load disc around the viewer.
+func regenerate() -> void:
+	_rebuild()
+
+
+func _on_noise_resource_changed() -> void:
+	if auto_regenerate and is_inside_tree():
+		_invalidate_heights()
+		_rebuild()
+
+
+func _on_gradient_resource_changed() -> void:
+	if auto_regenerate and is_inside_tree():
+		_rebuild_resident_meshes()
+
+
+func _sync_chunk_collision() -> void:
+	for chunk in _chunks.values():
+		if chunk != null:
+			chunk.sync_collision(self)
+	for chunk in _cache.values():
+		if chunk != null:
+			chunk.sync_collision(self)
+	_enforce_cache_budget()
 
 
 ## Request a full rebuild of the load disc around the focus (editor preview /
@@ -231,6 +297,7 @@ func _do_rebuild() -> void:
 	_clear_chunks()
 	for key in _wanted_set(_focus_world()):
 		build_chunk(Vector2i(key.x, key.y), key.z)
+	regenerated.emit()
 
 
 ## One streaming step: park chunks that left the wanted area, then build the
@@ -361,7 +428,10 @@ func _wanted_chunks_single(fp: Vector2) -> Dictionary:
 ## in a table but not yet a child, while a stray from an old scene save is a
 ## child but in no table. Double queue_free on the intersection is a no-op.
 func _clear_chunks() -> void:
-	for chunk in _chunks.values():
+	var unloaded_keys: Array[Vector3i] = []
+	for key: Vector3i in _chunks:
+		unloaded_keys.append(key)
+		var chunk = _chunks[key]
 		if chunk != null:
 			chunk.queue_free()
 	for chunk in _cache.values():
@@ -373,6 +443,8 @@ func _clear_chunks() -> void:
 	_chunks.clear()
 	_cache.clear()
 	_cache_bytes = 0
+	for key in unloaded_keys:
+		chunk_unloaded.emit(key)
 
 
 ## Build the chunk centered at `cc`: register it (so level_at hits its cache for
@@ -387,11 +459,13 @@ func _clear_chunks() -> void:
 ## At runtime get_edited_scene_root() is null, so chunks stay unowned there.
 func build_chunk(cc: Vector2i, lod: int = 0) -> void:
 	var chunk := ChunkScript.new()
-	_chunks[Vector3i(cc.x, cc.y, lod)] = chunk
+	var key := Vector3i(cc.x, cc.y, lod)
+	_chunks[key] = chunk
 	add_child.call_deferred(chunk)
 	if Engine.is_editor_hint() and is_inside_tree():
 		chunk.set_owner.bind(get_tree().get_edited_scene_root()).call_deferred()
 	chunk.setup(self, cc, lod)
+	chunk_loaded.emit(key)
 
 
 ## Keep the generated chunks owned (selectable/debuggable) during an edit
@@ -458,6 +532,7 @@ func _park_chunk(key: Vector3i) -> void:
 	_cache_bytes += chunk.byte_size
 	_cache[key] = chunk          # insertion at the tail = most recently used
 	_enforce_cache_budget()
+	chunk_unloaded.emit(key)
 
 
 ## Bring a parked chunk back to active in place — show it, re-enable collision —
@@ -471,6 +546,7 @@ func _revive(key: Vector3i) -> bool:
 	_cache_bytes -= chunk.byte_size
 	chunk.set_parked(false)
 	_chunks[key] = chunk
+	chunk_loaded.emit(key)
 	return true
 
 

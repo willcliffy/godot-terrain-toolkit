@@ -63,16 +63,40 @@ func setup(terrain: Node3D, center_cell: Vector2i, lod_level: int = 0) -> void:
 
 	# Coarse rings are visual only — gameplay queries hit the full-res surface
 	# function, not the meshes, so distant LODs skip trimesh collision entirely.
-	if lod == 0:
+	if lod == 0 and terrain.generate_collision:
+		_ensure_collision_nodes(terrain)
+
+	rebake(terrain)
+
+
+func _ensure_collision_nodes(terrain: Node3D) -> void:
+	if _body == null:
 		_body = StaticBody3D.new()
 		_body.name = "Body"
 		add_child(_body)
-
+	_body.collision_layer = terrain.collision_layer
+	_body.collision_mask = terrain.collision_mask
+	if _collision == null:
 		_collision = CollisionShape3D.new()
 		_collision.name = "Collision"
 		_body.add_child(_collision)
+	_collision.disabled = not visible
 
-	rebake(terrain)
+
+func sync_collision(terrain: Node3D) -> void:
+	if lod != 0:
+		return
+	if terrain.generate_collision:
+		_ensure_collision_nodes(terrain)
+		if _collision.shape == null and _mesh_instance != null and _mesh_instance.mesh != null:
+			_collision.shape = (_mesh_instance.mesh as ArrayMesh).create_trimesh_shape()
+	else:
+		if _body != null:
+			_body.queue_free()
+			_body = null
+		_collision = null
+	if _mesh_instance != null and _mesh_instance.mesh != null:
+		_measure(_mesh_instance.mesh as ArrayMesh)
 
 
 ## (Re)populate the level cache for this chunk's cells via HexTerrain.baked_level,
@@ -97,8 +121,13 @@ func rebake(terrain: Node3D) -> void:
 	var mesh: ArrayMesh = terrain.bake_chunk_mesh(center, origin, lod)
 	_mesh_instance.mesh = mesh
 	_mesh_instance.material_override = terrain.get_material()
-	if _collision != null:
+	if lod == 0 and terrain.generate_collision:
+		_ensure_collision_nodes(terrain)
 		_collision.shape = mesh.create_trimesh_shape()
+	elif _body != null:
+		_body.queue_free()
+		_body = null
+		_collision = null
 	_measure(mesh)
 	rebuild_trees(terrain)
 
