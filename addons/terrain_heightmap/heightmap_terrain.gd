@@ -1,0 +1,810 @@
+@tool
+class_name HeightmapTerrain
+extends Node3D
+## CPU heightmap terrain supporting both FINITE single-mesh mode (with optional
+## HeightMapShape3D or trimesh collision) and STREAMED chunked LOD mode around
+## viewers/active camera via WorkerThreadPool.
+##
+## Streamed mode unloads chunks beyond `unload_radius` (with hysteresis) and
+## adds downward edge skirts along chunk borders to hide LOD T-junction cracks.
+
+signal chunk_loaded(key: Vector2i)
+signal chunk_unloaded(key: Vector2i)
+signal terrain_regenerated
+
+enum Mode {
+	## Single configurable-resolution ArrayMesh covering a finite rectangle.
+	FINITE,
+	## Infinite/bounded chunked LOD streaming around `viewers` or active Camera3D.
+	STREAMED,
+}
+
+enum FiniteCollisionType {
+	## Godot HeightMapShape3D (1 sample per world unit, scaled for fractional sizes).
+	HEIGHTMAP_SHAPE,
+	## Exact ConcavePolygonShape3D built from mesh surface triangles.
+	TRIMESH,
+}
+
+const HeightmapSourceScript := preload("heightmap_source.gd")
+
+@export_group("Source & Rendering")
+## Heightfield data source (NoiseHeightmapSource or ImageHeightmapSource).
+@export var source: HeightmapSourceScript = null
+## Terrain generation mode: FINITE single mesh or STREAMED LOD chunks.
+@export var mode: Mode = Mode.STREAMED
+## Material applied to generated MeshInstance3D nodes.
+@export var material: Material = null
+## UV tiling multiplier across terrain_size (FINITE) or per chunk (STREAMED).
+@export var uv_scale: Vector2 = Vector2(1.0, 1.0)
+
+@export_group("Finite Mode")
+## World-space XZ extent when `source` is unbounded or `use_source_bounds` is false.
+@export var terrain_size: Vector2 = Vector2(100.0, 100.0)
+## Automatically adopt `source.get_bounds_rect().size` in FINITE mode when non-empty.
+@export var use_source_bounds: bool = true
+## Vertex grid dimensions (width x depth) for the single FINITE ArrayMesh.
+@export var mesh_resolution: Vector2i = Vector2i(65, 65)
+## Collider shape type built in FINITE mode when `generate_collision` is enabled.
+@export var finite_collision_type: FiniteCollisionType = FiniteCollisionType.HEIGHTMAP_SHAPE
+
+@export_group("Streamed LOD")
+## Nodes to stream chunks around. Falls back to active Camera3D or origin if empty.
+@export var viewers: Array[Node3D] = []
+## World-space width/depth of each square streamed chunk.
+@export_range(4.0, 512.0, 1.0) var chunk_size: float = 48.0
+## Horizontal radius around viewers within which chunks are loaded.
+@export_range(16.0, 4096.0, 1.0) var load_radius: float = 192.0
+## Horizontal radius beyond which loaded chunks are freed (>= load_radius for hysteresis).
+@export_range(16.0, 4096.0, 1.0) var unload_radius: float = 256.0
+## Subdivisions per chunk edge at close range (`<= lod_start_radius`).
+@export_range(2, 128, 1) var max_subdivisions: int = 32
+## Subdivisions per chunk edge at far range (`>= lod_end_radius`).
+@export_range(2, 64, 1) var min_subdivisions: int = 4
+## Distance at which subdivision count starts stepping down from `max_subdivisions`.
+@export_range(0.0, 2048.0, 1.0) var lod_start_radius: float = 64.0
+## Distance at which subdivision count reaches `min_subdivisions`.
+@export_range(1.0, 4096.0, 1.0) var lod_end_radius: float = 200.0
+## Downward skirt depth on chunk borders (world units) to conceal LOD cracks (0 = off).
+@export_range(0.0, 64.0, 0.25) var skirt_depth: float = 4.0
+## Max concurrent WorkerThreadPool tasks (0 = automatic based on CPU count).
+@export_range(0, 32, 1) var max_concurrent_jobs: int = 0
+## Max completed streamed chunks uploaded to the scene tree per frame.
+@export_range(1, 32, 1) var uploads_per_frame: int = 4
+
+@export_group("Collision")
+## Generate StaticBody3D colliders (HeightMapShape3D / ConcavePolygonShape3D).
+@export var generate_collision: bool = true
+## In STREAMED mode, only chunks within this radius build trimesh collision (< 0 = all).
+@export var collision_radius: float = 160.0
+@export_flags_3d_physics var collision_layer: int = 1
+@export_flags_3d_physics var collision_mask: int = 1
+
+@export_group("Editor")
+## Generate an initial preview when opened in the Godot editor.
+@export var preview_in_editor: bool = true
+## Continuously stream around editor viewport/viewers in editor when enabled.
+@export var debug_stream_in_editor: bool = false
+## Inspector one-shot trigger to clear and rebuild terrain.
+@export var regenerate_trigger: bool = false:
+	set(value):
+		regenerate_trigger = false
+		if value and is_inside_tree():
+			regenerate()
+
+
+class _ChunkEntry:
+	var node: MeshInstance3D
+	var body: StaticBody3D
+	var subdivisions: int = 0
+	var has_collision: bool = false
+
+
+var _generation_id: int = 0
+var _source_snapshot: HeightmapSourceScript = null
+var _chunks: Dictionary = {}          # Vector2i -> _ChunkEntry
+var _finite_mesh_node: MeshInstance3D = null
+var _finite_body_node: StaticBody3D = null
+
+var _job_queue: Array[Dictionary] = []  # pending {key, subdivisions, want_collision, dist}
+var _queued_keys: Dictionary = {}       # Vector2i -> {subdivisions, want_collision}
+var _in_flight: Dictionary = {}         # Vector2i -> {subdivisions, want_collision, seq}
+var _key_seq: Dictionary = {}           # Vector2i -> int (latest requested seq per chunk)
+var _tasks: Array[int] = []             # active WorkerThreadPool task IDs
+var _results: Array[Dictionary] = []    # completed payloads from worker threads
+var _results_mutex := Mutex.new()
+
+
+func _ready() -> void:
+	if Engine.is_editor_hint() and not preview_in_editor:
+		set_process(false)
+		return
+	regenerate()
+
+
+func _exit_tree() -> void:
+	_wait_and_clear_tasks()
+
+
+func _process(_delta: float) -> void:
+	if Engine.is_editor_hint() and not debug_stream_in_editor:
+		return
+	if mode != Mode.STREAMED or _source_snapshot == null:
+		return
+
+	_reap_completed_tasks()
+	_upload_completed_results()
+	_reconcile_streamed()
+	_dispatch_queued_jobs()
+
+
+func _get_configuration_warnings() -> PackedStringArray:
+	var warnings := PackedStringArray()
+	if source == null:
+		warnings.append("Assign a HeightmapSource (NoiseHeightmapSource or ImageHeightmapSource).")
+	if mode == Mode.STREAMED and unload_radius < load_radius:
+		warnings.append("unload_radius should be >= load_radius for streaming hysteresis.")
+	return warnings
+
+
+## Adds a viewer Node3D for STREAMED mode chunk loading.
+func add_viewer(node: Node3D) -> void:
+	if node != null and node not in viewers:
+		viewers.append(node)
+
+
+## Removes a viewer Node3D from STREAMED mode tracking.
+func remove_viewer(node: Node3D) -> void:
+	viewers.erase(node)
+
+
+## Returns terrain surface height Y at terrain-local coordinates `(x, z)`.
+func surface_height(x: float, z: float) -> float:
+	if source == null:
+		return 0.0
+	return source.sample_height(x, z)
+
+
+## Returns terrain surface normal at terrain-local coordinates `(x, z)`.
+func surface_normal(x: float, z: float, step: float = 0.5) -> Vector3:
+	if source == null:
+		return Vector3.UP
+	return source.sample_normal(x, z, step)
+
+
+## Returns the number of currently active chunks (or 1 when FINITE terrain is built).
+func active_chunk_count() -> int:
+	if mode == Mode.FINITE:
+		return 1 if _finite_mesh_node != null and is_instance_valid(_finite_mesh_node) else 0
+	return _chunks.size()
+
+
+## Returns true when no chunk work is queued, running on WorkerThreadPool, or awaiting upload.
+func is_idle() -> bool:
+	if mode == Mode.FINITE:
+		return true
+	_results_mutex.lock()
+	var has_results := not _results.is_empty()
+	_results_mutex.unlock()
+	return _job_queue.is_empty() and _tasks.is_empty() and not has_results
+
+
+## Clears existing geometry/collision and rebuilds from the current `source` and settings.
+func regenerate() -> void:
+	_clear_terrain()
+	if not is_inside_tree():
+		return
+
+	if source == null:
+		push_warning("HeightmapTerrain: no HeightmapSource assigned — skipping generation.")
+		_source_snapshot = null
+		return
+
+	_source_snapshot = source.snapshot()
+	if _source_snapshot == null:
+		push_error("HeightmapTerrain: source.snapshot() returned null.")
+		return
+
+	if mode == Mode.FINITE:
+		set_process(false)
+		_build_finite()
+		terrain_regenerated.emit()
+	else:
+		set_process(not Engine.is_editor_hint() or debug_stream_in_editor)
+		_reconcile_streamed()
+		if Engine.is_editor_hint() and not debug_stream_in_editor:
+			_build_streamed_sync_preview()
+		else:
+			_dispatch_queued_jobs()
+		terrain_regenerated.emit()
+
+
+func _clear_terrain() -> void:
+	_wait_and_clear_tasks()
+	_chunks.clear()
+	_finite_mesh_node = null
+	_finite_body_node = null
+	for child in get_children():
+		remove_child(child)
+		child.free()
+
+
+func _wait_and_clear_tasks() -> void:
+	_generation_id += 1
+	for tid in _tasks:
+		WorkerThreadPool.wait_for_task_completion(tid)
+	_tasks.clear()
+	_results_mutex.lock()
+	_results.clear()
+	_results_mutex.unlock()
+	_job_queue.clear()
+	_queued_keys.clear()
+	_in_flight.clear()
+	_key_seq.clear()
+
+
+func _effective_finite_size() -> Vector2:
+	if use_source_bounds and _source_snapshot != null:
+		var bounds := _source_snapshot.get_bounds_rect()
+		if bounds.has_area():
+			return bounds.size
+	return Vector2(maxf(terrain_size.x, 1.0), maxf(terrain_size.y, 1.0))
+
+
+func _build_finite() -> void:
+	var size := _effective_finite_size()
+	var w := maxi(2, mesh_resolution.x)
+	var h := maxi(2, mesh_resolution.y)
+	var origin := Vector2(-size.x * 0.5, -size.y * 0.5)
+	var data := _build_grid_arrays(
+		origin, size, w - 1, h - 1, 0.0, uv_scale,
+		generate_collision and finite_collision_type == FiniteCollisionType.TRIMESH,
+		_source_snapshot, true
+	)
+
+	var mesh := _arrays_to_mesh(data)
+	var mi := MeshInstance3D.new()
+	mi.name = "TerrainMesh"
+	mi.mesh = mesh
+	if material != null:
+		mi.material_override = material
+	add_child(mi)
+	_finite_mesh_node = mi
+
+	if generate_collision:
+		var body := StaticBody3D.new()
+		body.name = "TerrainBody"
+		body.collision_layer = collision_layer
+		body.collision_mask = collision_mask
+
+		var col := CollisionShape3D.new()
+		col.name = "TerrainCollision"
+		if finite_collision_type == FiniteCollisionType.HEIGHTMAP_SHAPE:
+			var w_s := maxi(2, roundi(size.x) + 1)
+			var h_s := maxi(2, roundi(size.y) + 1)
+			col.shape = _build_heightmap_shape(_source_snapshot, size, w_s, h_s)
+			var sx := size.x / float(w_s - 1)
+			var sz := size.y / float(h_s - 1)
+			if not is_equal_approx(sx, 1.0) or not is_equal_approx(sz, 1.0):
+				col.scale = Vector3(sx, 1.0, sz)
+		else:
+			var tri := ConcavePolygonShape3D.new()
+			tri.set_faces(data["collision_faces"])
+			col.shape = tri
+
+		body.add_child(col)
+		add_child(body)
+		_finite_body_node = body
+
+
+static func _build_heightmap_shape(src: HeightmapSourceScript, size: Vector2, w: int, h: int) -> HeightMapShape3D:
+	var shape := HeightMapShape3D.new()
+	shape.map_width = w
+	shape.map_depth = h
+	var data := PackedFloat32Array()
+	data.resize(w * h)
+	for zi in h:
+		var v := float(zi) / float(h - 1)
+		var wz := (v - 0.5) * size.y
+		var row := zi * w
+		for xi in w:
+			var u := float(xi) / float(w - 1)
+			var wx := (u - 0.5) * size.x
+			data[row + xi] = src.sample_height(wx, wz)
+	shape.map_data = data
+	return shape
+
+
+func _build_streamed_sync_preview() -> void:
+	while not _job_queue.is_empty():
+		var job: Dictionary = _job_queue.pop_front()
+		var key: Vector2i = job["key"]
+		_queued_keys.erase(key)
+		var subdivs: int = job["subdivisions"]
+		var want_col: bool = job["want_collision"]
+		var origin := Vector2(float(key.x) * chunk_size, float(key.y) * chunk_size)
+		var data := _build_grid_arrays(
+			origin, Vector2(chunk_size, chunk_size), subdivs, subdivs,
+			skirt_depth, uv_scale, want_col, _source_snapshot, false
+		)
+		_apply_chunk_payload({
+			"gen_id": _generation_id,
+			"key": key,
+			"subdivisions": subdivs,
+			"want_collision": want_col,
+			"data": data,
+		})
+
+
+func _resolve_viewer_positions() -> Array[Vector2]:
+	var out: Array[Vector2] = []
+	for v in viewers:
+		if is_instance_valid(v):
+			var local := to_local(v.global_position) if v.is_inside_tree() and is_inside_tree() else v.position
+			out.append(Vector2(local.x, local.z))
+	if out.is_empty() and is_inside_tree():
+		var vp := get_viewport()
+		if vp != null:
+			var cam := vp.get_camera_3d()
+			if cam != null and is_instance_valid(cam):
+				var local_cam := to_local(cam.global_position) if cam.is_inside_tree() else cam.position
+				out.append(Vector2(local_cam.x, local_cam.z))
+	if out.is_empty():
+		out.append(Vector2.ZERO)
+	return out
+
+
+func _chunk_center_xz(key: Vector2i) -> Vector2:
+	return Vector2((float(key.x) + 0.5) * chunk_size, (float(key.y) + 0.5) * chunk_size)
+
+
+static func _min_distance(point: Vector2, targets: Array[Vector2]) -> float:
+	var best := INF
+	for t in targets:
+		var d := point.distance_to(t)
+		if d < best:
+			best = d
+	return best
+
+
+func _subdivisions_for_distance(dist: float) -> int:
+	var hi := maxi(2, max_subdivisions)
+	var lo := clampi(min_subdivisions, 2, hi)
+	if hi == lo:
+		return hi
+	if dist <= lod_start_radius:
+		return hi
+	if dist >= lod_end_radius:
+		return lo
+	var span := maxf(lod_end_radius - lod_start_radius, 0.001)
+	var t := clampf((dist - lod_start_radius) / span, 0.0, 1.0)
+	var raw := lerpf(float(hi), float(lo), t)
+	var step := maxi(2, (hi - lo) / 4)
+	var quantized := lo + roundi((raw - float(lo)) / float(step)) * step
+	return clampi(quantized, lo, hi)
+
+
+func _reconcile_streamed() -> void:
+	var viewer_xzs := _resolve_viewer_positions()
+	var eff_load := maxf(load_radius, 1.0)
+	var eff_unload := maxf(unload_radius, eff_load)
+
+	# 1. Unload distant chunks past unload_radius (hysteresis band is (load_radius, unload_radius]).
+	var to_unload: Array[Vector2i] = []
+	for key: Vector2i in _chunks:
+		if _min_distance(_chunk_center_xz(key), viewer_xzs) > eff_unload:
+			to_unload.append(key)
+	for key in to_unload:
+		_unload_chunk(key)
+
+	# 2. Drop queued jobs that moved outside unload_radius before starting.
+	if not _job_queue.is_empty():
+		var kept: Array[Dictionary] = []
+		for job in _job_queue:
+			var key: Vector2i = job["key"]
+			if _min_distance(_chunk_center_xz(key), viewer_xzs) <= eff_unload:
+				kept.append(job)
+			else:
+				_queued_keys.erase(key)
+		_job_queue = kept
+
+	# 3. Enqueue chunks within load_radius that are missing or need LOD/collision update.
+	var seen: Dictionary = {}
+	for vp in viewer_xzs:
+		var min_cx := floori((vp.x - eff_load) / chunk_size) - 1
+		var max_cx := ceili((vp.x + eff_load) / chunk_size)
+		var min_cz := floori((vp.y - eff_load) / chunk_size) - 1
+		var max_cz := ceili((vp.y + eff_load) / chunk_size)
+		for cz in range(min_cz, max_cz + 1):
+			for cx in range(min_cx, max_cx + 1):
+				var key := Vector2i(cx, cz)
+				if seen.has(key):
+					continue
+				seen[key] = true
+				var dist := _min_distance(_chunk_center_xz(key), viewer_xzs)
+				if dist > eff_load:
+					continue
+
+				var target_subdivs := _subdivisions_for_distance(dist)
+				var want_col := generate_collision and (collision_radius < 0.0 or dist <= collision_radius)
+
+				var existing: _ChunkEntry = _chunks.get(key)
+				if existing != null and existing.subdivisions == target_subdivs:
+					if existing.has_collision == want_col:
+						continue
+					if existing.has_collision and not want_col:
+						_strip_chunk_collision(existing)
+						continue
+
+				if _in_flight.has(key):
+					var flight: Dictionary = _in_flight[key]
+					if flight["subdivisions"] == target_subdivs and flight["want_collision"] == want_col:
+						continue
+
+				if _queued_keys.has(key):
+					var queued: Dictionary = _queued_keys[key]
+					if queued["subdivisions"] == target_subdivs and queued["want_collision"] == want_col:
+						continue
+					# Update queued parameters in-place
+					for job in _job_queue:
+						if job["key"] == key:
+							job["subdivisions"] = target_subdivs
+							job["want_collision"] = want_col
+							job["dist"] = dist
+							break
+					_queued_keys[key] = {"subdivisions": target_subdivs, "want_collision": want_col}
+					continue
+
+				_job_queue.append({
+					"key": key,
+					"subdivisions": target_subdivs,
+					"want_collision": want_col,
+					"dist": dist,
+				})
+				_queued_keys[key] = {"subdivisions": target_subdivs, "want_collision": want_col}
+
+	if _job_queue.size() > 1:
+		_job_queue.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
+			return float(a["dist"]) < float(b["dist"])
+		)
+
+
+func _dispatch_queued_jobs() -> void:
+	if _job_queue.is_empty() or _source_snapshot == null:
+		return
+	var limit := max_concurrent_jobs if max_concurrent_jobs > 0 else maxi(1, OS.get_processor_count() - 1)
+	while _tasks.size() < limit and not _job_queue.is_empty():
+		var job: Dictionary = _job_queue.pop_front()
+		var key: Vector2i = job["key"]
+		_queued_keys.erase(key)
+		var subdivs: int = job["subdivisions"]
+		var want_col: bool = job["want_collision"]
+		var seq: int = int(_key_seq.get(key, 0)) + 1
+		_key_seq[key] = seq
+		_in_flight[key] = {"subdivisions": subdivs, "want_collision": want_col, "seq": seq}
+		var payload := {
+			"gen_id": _generation_id,
+			"seq": seq,
+			"key": key,
+			"subdivisions": subdivs,
+			"want_collision": want_col,
+			"chunk_size": chunk_size,
+			"skirt_depth": skirt_depth,
+			"uv_scale": uv_scale,
+			"source": _source_snapshot,
+		}
+		var tid := WorkerThreadPool.add_task(_worker_build_chunk.bind(payload))
+		_tasks.append(tid)
+
+
+func _worker_build_chunk(params: Dictionary) -> void:
+	var key: Vector2i = params["key"]
+	var c_size: float = params["chunk_size"]
+	var subdivs: int = params["subdivisions"]
+	var want_col: bool = params["want_collision"]
+	var s_depth: float = params["skirt_depth"]
+	var uvs: Vector2 = params["uv_scale"]
+	var src: HeightmapSourceScript = params["source"]
+	var origin := Vector2(float(key.x) * c_size, float(key.y) * c_size)
+
+	var data := _build_grid_arrays(
+		origin, Vector2(c_size, c_size), subdivs, subdivs,
+		s_depth, uvs, want_col, src, false
+	)
+	_results_mutex.lock()
+	_results.append({
+		"gen_id": params["gen_id"],
+		"seq": params["seq"],
+		"key": key,
+		"subdivisions": subdivs,
+		"want_collision": want_col,
+		"data": data,
+	})
+	_results_mutex.unlock()
+
+
+func _reap_completed_tasks() -> void:
+	var i := _tasks.size() - 1
+	while i >= 0:
+		var tid := _tasks[i]
+		if WorkerThreadPool.is_task_completed(tid):
+			WorkerThreadPool.wait_for_task_completion(tid)
+			_tasks.remove_at(i)
+		i -= 1
+
+
+func _upload_completed_results() -> void:
+	var uploaded := 0
+	var viewer_xzs := _resolve_viewer_positions()
+	var eff_unload := maxf(unload_radius, maxf(load_radius, 1.0))
+
+	while uploaded < uploads_per_frame:
+		_results_mutex.lock()
+		var item: Dictionary = _results.pop_front() if not _results.is_empty() else {}
+		_results_mutex.unlock()
+		if item.is_empty():
+			break
+
+		var key: Vector2i = item["key"]
+		var item_seq := int(item.get("seq", 0))
+		var flight: Dictionary = _in_flight.get(key, {})
+		if not flight.is_empty() and int(flight.get("seq", -1)) == item_seq:
+			_in_flight.erase(key)
+
+		if int(item["gen_id"]) != _generation_id:
+			continue
+		if item_seq != int(_key_seq.get(key, item_seq)):
+			continue
+		if _min_distance(_chunk_center_xz(key), viewer_xzs) > eff_unload:
+			continue
+
+		_apply_chunk_payload(item)
+		uploaded += 1
+
+
+func _apply_chunk_payload(item: Dictionary) -> void:
+	var key: Vector2i = item["key"]
+	var subdivs: int = item["subdivisions"]
+	var want_col: bool = item["want_collision"]
+	var data: Dictionary = item["data"]
+
+	var existing: _ChunkEntry = _chunks.get(key)
+	if existing == null:
+		existing = _ChunkEntry.new()
+		var mi := MeshInstance3D.new()
+		mi.name = "Chunk_%d_%d" % [key.x, key.y]
+		mi.position = Vector3(float(key.x) * chunk_size, 0.0, float(key.y) * chunk_size)
+		if material != null:
+			mi.material_override = material
+		add_child(mi)
+		existing.node = mi
+		_chunks[key] = existing
+	else:
+		if material != null:
+			existing.node.material_override = material
+
+	existing.node.mesh = _arrays_to_mesh(data)
+	existing.subdivisions = subdivs
+
+	if want_col:
+		if existing.body == null:
+			var body := StaticBody3D.new()
+			body.name = "Body"
+			body.collision_layer = collision_layer
+			body.collision_mask = collision_mask
+			var col := CollisionShape3D.new()
+			col.name = "Collision"
+			body.add_child(col)
+			existing.node.add_child(body)
+			existing.body = body
+		var tri := ConcavePolygonShape3D.new()
+		tri.set_faces(data["collision_faces"])
+		var col_node := existing.body.get_node("Collision") as CollisionShape3D
+		col_node.shape = tri
+		existing.has_collision = true
+	else:
+		_strip_chunk_collision(existing)
+
+	chunk_loaded.emit(key)
+
+
+func _strip_chunk_collision(entry: _ChunkEntry) -> void:
+	if entry.body != null and is_instance_valid(entry.body):
+		if entry.body.get_parent() != null:
+			entry.body.get_parent().remove_child(entry.body)
+		entry.body.queue_free()
+		entry.body = null
+	entry.has_collision = false
+
+
+func _unload_chunk(key: Vector2i) -> void:
+	var entry: _ChunkEntry = _chunks.get(key)
+	_chunks.erase(key)
+	if entry != null and entry.node != null and is_instance_valid(entry.node):
+		if entry.node.get_parent() == self:
+			remove_child(entry.node)
+		entry.node.queue_free()
+	chunk_unloaded.emit(key)
+
+
+static func _arrays_to_mesh(data: Dictionary) -> ArrayMesh:
+	var arrays: Array = []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = data["verts"]
+	arrays[Mesh.ARRAY_NORMAL] = data["normals"]
+	arrays[Mesh.ARRAY_TEX_UV] = data["uvs"]
+	arrays[Mesh.ARRAY_INDEX] = data["indices"]
+	var mesh := ArrayMesh.new()
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	return mesh
+
+
+## Pure static mesh/collision array builder safe to execute on WorkerThreadPool.
+## Vertices are generated in local space relative to `local_offset` (origin for
+## streamed chunks so vertex coordinates start at (0, y, 0); centered for finite).
+static func _build_grid_arrays(
+	world_origin: Vector2,
+	area_size: Vector2,
+	cells_x: int,
+	cells_z: int,
+	skirt: float,
+	uv_mult: Vector2,
+	build_collision: bool,
+	src: HeightmapSourceScript,
+	centered_local: bool
+) -> Dictionary:
+	var w := cells_x + 1
+	var h := cells_z + 1
+	var top_vert_count := w * h
+	var has_skirt := skirt > 0.0
+	var skirt_vert_count := 2 * (w + h) if has_skirt else 0
+	var total_verts := top_vert_count + skirt_vert_count
+
+	var top_index_count := cells_x * cells_z * 6
+	var skirt_index_count := 2 * (cells_x + cells_z) * 6 if has_skirt else 0
+	var total_indices := top_index_count + skirt_index_count
+
+	var verts := PackedVector3Array()
+	var normals := PackedVector3Array()
+	var uvs := PackedVector2Array()
+	var indices := PackedInt32Array()
+	verts.resize(total_verts)
+	normals.resize(total_verts)
+	uvs.resize(total_verts)
+	indices.resize(total_indices)
+
+	var step_x := area_size.x / float(cells_x)
+	var step_z := area_size.y / float(cells_z)
+	var base_local := -area_size * 0.5 if centered_local else Vector2.ZERO
+
+	for zi in h:
+		var v := float(zi) / float(cells_z)
+		var lz := base_local.y + v * area_size.y
+		var wz := world_origin.y + v * area_size.y
+		var row := zi * w
+		for xi in w:
+			var u := float(xi) / float(cells_x)
+			var lx := base_local.x + u * area_size.x
+			var wx := world_origin.x + u * area_size.x
+			var vi := row + xi
+
+			var y := src.sample_height(wx, wz)
+			verts[vi] = Vector3(lx, y, lz)
+			normals[vi] = src.sample_normal(wx, wz, minf(step_x, step_z))
+			uvs[vi] = Vector2(u * uv_mult.x, v * uv_mult.y)
+
+	var idx := 0
+	for zi in cells_z:
+		for xi in cells_x:
+			var tl := zi * w + xi
+			var tr := tl + 1
+			var bl := tl + w
+			var br := bl + 1
+			indices[idx] = tl
+			indices[idx + 1] = tr
+			indices[idx + 2] = bl
+			indices[idx + 3] = tr
+			indices[idx + 4] = br
+			indices[idx + 5] = bl
+			idx += 6
+
+	var collision_faces := PackedVector3Array()
+	if build_collision:
+		collision_faces.resize(top_index_count)
+		for i in top_index_count:
+			collision_faces[i] = verts[indices[i]]
+
+	if has_skirt:
+		var sv := top_vert_count
+		# North border (z = 0, outward -Z)
+		var north_base := sv
+		for xi in w:
+			var top_i := xi
+			verts[sv] = verts[top_i] - Vector3(0.0, skirt, 0.0)
+			normals[sv] = normals[top_i]
+			uvs[sv] = uvs[top_i]
+			sv += 1
+		for xi in cells_x:
+			var ta := xi
+			var tb := xi + 1
+			var ba := north_base + xi
+			var bb := ba + 1
+			indices[idx] = ta
+			indices[idx + 1] = ba
+			indices[idx + 2] = tb
+			indices[idx + 3] = tb
+			indices[idx + 4] = ba
+			indices[idx + 5] = bb
+			idx += 6
+
+		# South border (z = cells_z, outward +Z)
+		var south_base := sv
+		var south_row := cells_z * w
+		for xi in w:
+			var top_i := south_row + xi
+			verts[sv] = verts[top_i] - Vector3(0.0, skirt, 0.0)
+			normals[sv] = normals[top_i]
+			uvs[sv] = uvs[top_i]
+			sv += 1
+		for xi in cells_x:
+			var ta := south_row + xi
+			var tb := ta + 1
+			var ba := south_base + xi
+			var bb := ba + 1
+			indices[idx] = ta
+			indices[idx + 1] = tb
+			indices[idx + 2] = ba
+			indices[idx + 3] = tb
+			indices[idx + 4] = bb
+			indices[idx + 5] = ba
+			idx += 6
+
+		# West border (x = 0, outward -X)
+		var west_base := sv
+		for zi in h:
+			var top_i := zi * w
+			verts[sv] = verts[top_i] - Vector3(0.0, skirt, 0.0)
+			normals[sv] = normals[top_i]
+			uvs[sv] = uvs[top_i]
+			sv += 1
+		for zi in cells_z:
+			var ta := zi * w
+			var tb := (zi + 1) * w
+			var ba := west_base + zi
+			var bb := ba + 1
+			indices[idx] = ta
+			indices[idx + 1] = tb
+			indices[idx + 2] = ba
+			indices[idx + 3] = tb
+			indices[idx + 4] = bb
+			indices[idx + 5] = ba
+			idx += 6
+
+		# East border (x = cells_x, outward +X)
+		var east_base := sv
+		for zi in h:
+			var top_i := zi * w + cells_x
+			verts[sv] = verts[top_i] - Vector3(0.0, skirt, 0.0)
+			normals[sv] = normals[top_i]
+			uvs[sv] = uvs[top_i]
+			sv += 1
+		for zi in cells_z:
+			var ta := zi * w + cells_x
+			var tb := (zi + 1) * w + cells_x
+			var ba := east_base + zi
+			var bb := ba + 1
+			indices[idx] = ta
+			indices[idx + 1] = ba
+			indices[idx + 2] = tb
+			indices[idx + 3] = tb
+			indices[idx + 4] = ba
+			indices[idx + 5] = bb
+			idx += 6
+
+	return {
+		"verts": verts,
+		"normals": normals,
+		"uvs": uvs,
+		"indices": indices,
+		"collision_faces": collision_faces,
+	}

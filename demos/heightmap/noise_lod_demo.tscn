@@ -1,0 +1,103 @@
+[gd_scene format=3]
+
+[ext_resource type="Script" path="res://demos/heightmap/noise_lod_demo.gd" id="1_demo"]
+[ext_resource type="Script" path="res://addons/terrain_heightmap/heightmap_terrain.gd" id="2_terrain"]
+[ext_resource type="Script" path="res://addons/terrain_heightmap/noise_heightmap_source.gd" id="3_source"]
+[ext_resource type="Shader" path="res://addons/terrain_heightmap/heightmap_slope.gdshader" id="4_shader"]
+[ext_resource type="Script" path="res://demos/shared/fly_camera.gd" id="5_cam"]
+[ext_resource type="Script" path="res://demos/shared/demo_hud.gd" id="6_hud"]
+
+[sub_resource type="ProceduralSkyMaterial" id="SkyMat"]
+sky_top_color = Color(0.22, 0.46, 0.80, 1)
+sky_horizon_color = Color(0.73, 0.84, 0.94, 1)
+ground_bottom_color = Color(0.16, 0.19, 0.20, 1)
+ground_horizon_color = Color(0.55, 0.63, 0.68, 1)
+
+[sub_resource type="Sky" id="SkyRes"]
+sky_material = SubResource("SkyMat")
+
+[sub_resource type="Environment" id="EnvRes"]
+background_mode = 2
+sky = SubResource("SkyRes")
+ambient_light_source = 3
+ambient_light_sky_contribution = 0.45
+tonemap_mode = 2
+fog_enabled = true
+fog_light_color = Color(0.70, 0.82, 0.92, 1)
+fog_density = 0.00045
+fog_sky_affect = 0.3
+
+[sub_resource type="FastNoiseLite" id="TerrainNoise"]
+noise_type = 2
+seed = 1337
+frequency = 0.011
+fractal_type = 1
+fractal_octaves = 5
+fractal_lacunarity = 2.05
+fractal_gain = 0.52
+
+[sub_resource type="Resource" id="NoiseSource"]
+script = ExtResource("3_source")
+noise = SubResource("TerrainNoise")
+base_height = 2.0
+amplitude = 68.0
+
+[sub_resource type="ShaderMaterial" id="SlopeMat"]
+render_priority = 0
+shader = ExtResource("4_shader")
+shader_parameter/low_color = Color(0.15, 0.34, 0.13, 1)
+shader_parameter/flat_color = Color(0.29, 0.49, 0.21, 1)
+shader_parameter/slope_color = Color(0.42, 0.37, 0.33, 1)
+shader_parameter/snow_color = Color(0.93, 0.95, 0.98, 1)
+shader_parameter/low_height = -12.0
+shader_parameter/mid_height = 6.0
+shader_parameter/snow_height = 17.0
+shader_parameter/snow_blend_range = 4.5
+shader_parameter/slope_threshold = 0.84
+shader_parameter/slope_blend = 0.10
+shader_parameter/snow_slope_min = 0.60
+shader_parameter/roughness_grass = 0.88
+shader_parameter/roughness_rock = 0.92
+shader_parameter/roughness_snow = 0.52
+shader_parameter/detail_strength = 0.06
+
+[node name="NoiseLodDemo" type="Node3D"]
+script = ExtResource("1_demo")
+
+[node name="WorldEnvironment" type="WorldEnvironment" parent="."]
+environment = SubResource("EnvRes")
+
+[node name="DirectionalLight3D" type="DirectionalLight3D" parent="."]
+transform = Transform3D(0.766044, -0.397131, 0.505405, 0, 0.786022, 0.618198, -0.642788, -0.473567, 0.602128, 0, 80, 0)
+light_color = Color(1, 0.96, 0.88, 1)
+light_energy = 1.35
+shadow_enabled = true
+
+[node name="FlyCamera" type="Camera3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 0.92, 0.39, 0, -0.39, 0.92, -85, 58, 110)
+current = true
+far = 1600.0
+script = ExtResource("5_cam")
+move_speed = 42.0
+
+[node name="HeightmapTerrain" type="Node3D" parent="." node_paths=PackedStringArray("viewers")]
+script = ExtResource("2_terrain")
+source = SubResource("NoiseSource")
+mode = 1
+material = SubResource("SlopeMat")
+viewers = [NodePath("../FlyCamera")]
+chunk_size = 48.0
+load_radius = 360.0
+unload_radius = 440.0
+max_subdivisions = 32
+min_subdivisions = 4
+lod_start_radius = 96.0
+lod_end_radius = 320.0
+skirt_depth = 5.0
+uploads_per_frame = 12
+generate_collision = true
+collision_radius = 128.0
+
+[node name="DemoHUD" type="CanvasLayer" parent="."]
+script = ExtResource("6_hud")
+title_text = "Heightmap Terrain — Streamed Infinite LOD"

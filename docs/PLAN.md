@@ -15,9 +15,9 @@ Update this table as each milestone finishes verification:
 | **M0** | Repo skeleton, `./godot.sh`, unified test runner, launcher | `done` | `./godot.sh --headless --path . --script res://tests/run.gd -- --self-check` |
 | **M1** | `addons/terrain_voxels` (GPU/CPU Marching Cubes + Planet LOD) | `done` | `./godot.sh --headless --path . --script res://tests/run.gd -- --filter=voxels` + GPU windowed check + screenshots |
 | **M2** | `addons/terrain_hex` (GBT Hex Terrain, LOD, LRU, Roads, Zones) | `done` | `./godot.sh --headless --path . --script res://tests/run.gd -- --filter=hex` + screenshots |
-| **M3** | `addons/terrain_heightmap` (CPU Noise/Image Heightfields + LOD) | `pending` | `./godot.sh --headless --path . --script res://tests/run.gd -- --filter=heightmap` + screenshots |
-| **M4** | `addons/terrain_clipmap` (Procedural GPU Clipmap + Collision) | `pending` | `./godot.sh --headless --path . --script res://tests/run.gd -- --filter=clipmap` + GPU windowed check + screenshots |
-| **M5** | `addons/terrain_wfc` (Pure-GDScript Chunked 3D WFC) | `pending` | `./godot.sh --headless --path . --script res://tests/run.gd -- --filter=wfc` + screenshots |
+| **M3** | `addons/terrain_heightmap` (CPU Noise/Image Heightfields + LOD) | `done` | `./godot.sh --headless --path . --script res://tests/run.gd -- --filter=heightmap` + screenshots |
+| **M4** | `addons/terrain_clipmap` (Procedural GPU Clipmap + Collision) | `done` | `./godot.sh --headless --path . --script res://tests/run.gd -- --filter=clipmap` + GPU windowed check + screenshots |
+| **M5** | `addons/terrain_wfc` (Pure-GDScript Chunked 3D WFC) | `done` | `./godot.sh --headless --path . --script res://tests/run.gd -- --filter=wfc` + screenshots |
 | **M6** | Code review, simplification & cross-addon consistency pass | `pending` | Full test suite + isolation checks + `docs/REVIEW_AND_FOLLOWUPS.md` |
 | **M7** | Final integration, isolation QA across all 5 addons, docs | `pending` | Full test suite + isolation check + launcher load |
 

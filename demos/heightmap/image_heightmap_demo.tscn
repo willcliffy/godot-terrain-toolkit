@@ -1,0 +1,104 @@
+[gd_scene format=3]
+
+[ext_resource type="Script" path="res://demos/heightmap/image_heightmap_demo.gd" id="1_demo"]
+[ext_resource type="Script" path="res://addons/terrain_heightmap/heightmap_terrain.gd" id="2_terrain"]
+[ext_resource type="Script" path="res://addons/terrain_heightmap/image_heightmap_source.gd" id="3_source"]
+[ext_resource type="Texture2D" path="res://demos/heightmap/assets/wgen_1.png" id="4_tex"]
+[ext_resource type="Shader" path="res://addons/terrain_heightmap/heightmap_slope.gdshader" id="5_shader"]
+[ext_resource type="Script" path="res://demos/shared/fly_camera.gd" id="6_cam"]
+[ext_resource type="Script" path="res://demos/shared/demo_hud.gd" id="7_hud"]
+
+[sub_resource type="ProceduralSkyMaterial" id="SkyMat"]
+sky_top_color = Color(0.24, 0.48, 0.82, 1)
+sky_horizon_color = Color(0.72, 0.84, 0.94, 1)
+ground_bottom_color = Color(0.14, 0.18, 0.22, 1)
+ground_horizon_color = Color(0.52, 0.62, 0.68, 1)
+
+[sub_resource type="Sky" id="SkyRes"]
+sky_material = SubResource("SkyMat")
+
+[sub_resource type="Environment" id="EnvRes"]
+background_mode = 2
+sky = SubResource("SkyRes")
+ambient_light_source = 3
+ambient_light_sky_contribution = 0.45
+tonemap_mode = 2
+fog_enabled = true
+fog_light_color = Color(0.70, 0.82, 0.92, 1)
+fog_density = 0.0008
+fog_sky_affect = 0.25
+
+[sub_resource type="Resource" id="ImageSource"]
+script = ExtResource("3_source")
+texture = ExtResource("4_tex")
+terrain_size = Vector2(200, 200)
+max_height = 42.0
+base_height = -3.0
+wrap_mode = 0
+
+[sub_resource type="ShaderMaterial" id="IslandSlopeMat"]
+render_priority = 0
+shader = ExtResource("5_shader")
+shader_parameter/low_color = Color(0.76, 0.69, 0.51, 1)
+shader_parameter/flat_color = Color(0.24, 0.46, 0.19, 1)
+shader_parameter/slope_color = Color(0.41, 0.37, 0.34, 1)
+shader_parameter/snow_color = Color(0.93, 0.95, 0.98, 1)
+shader_parameter/low_height = 2.0
+shader_parameter/mid_height = 11.0
+shader_parameter/snow_height = 28.0
+shader_parameter/snow_blend_range = 5.0
+shader_parameter/slope_threshold = 0.78
+shader_parameter/slope_blend = 0.12
+shader_parameter/snow_slope_min = 0.60
+shader_parameter/roughness_grass = 0.88
+shader_parameter/roughness_rock = 0.92
+shader_parameter/roughness_snow = 0.52
+shader_parameter/detail_strength = 0.05
+
+[sub_resource type="StandardMaterial3D" id="WaterMat"]
+transparency = 1
+albedo_color = Color(0.11, 0.36, 0.56, 0.82)
+roughness = 0.14
+metallic = 0.15
+
+[sub_resource type="PlaneMesh" id="WaterMesh"]
+material = SubResource("WaterMat")
+size = Vector2(280, 280)
+
+[node name="ImageHeightmapDemo" type="Node3D"]
+script = ExtResource("1_demo")
+
+[node name="WorldEnvironment" type="WorldEnvironment" parent="."]
+environment = SubResource("EnvRes")
+
+[node name="DirectionalLight3D" type="DirectionalLight3D" parent="."]
+transform = Transform3D(0.788011, -0.378827, 0.485282, 0, 0.788011, 0.615661, -0.615661, -0.485148, 0.620961, 0, 90, 0)
+light_color = Color(1, 0.96, 0.88, 1)
+light_energy = 1.35
+shadow_enabled = true
+
+[node name="FlyCamera" type="Camera3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 0.85, 0.52, 0, -0.52, 0.85, -125, 92, 138)
+current = true
+far = 1600.0
+script = ExtResource("6_cam")
+move_speed = 40.0
+
+[node name="HeightmapTerrain" type="Node3D" parent="."]
+script = ExtResource("2_terrain")
+source = SubResource("ImageSource")
+mode = 0
+material = SubResource("IslandSlopeMat")
+terrain_size = Vector2(200, 200)
+use_source_bounds = true
+mesh_resolution = Vector2i(160, 160)
+finite_collision_type = 0
+generate_collision = true
+
+[node name="WaterPlane" type="MeshInstance3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 2, 0)
+mesh = SubResource("WaterMesh")
+
+[node name="DemoHUD" type="CanvasLayer" parent="."]
+script = ExtResource("7_hud")
+title_text = "Heightmap Terrain — Finite Image + HeightMapShape3D"
