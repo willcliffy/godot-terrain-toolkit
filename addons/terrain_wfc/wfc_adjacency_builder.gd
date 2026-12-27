@@ -28,6 +28,7 @@ const OPPOSITE_DIR: Array[int] = [2, 3, 0, 1, 5, 4]
 
 const WfcModuleScript := preload("wfc_module.gd")
 const WfcPrototypeScript := preload("wfc_prototype.gd")
+const SceneMeshExtractorScript := preload("wfc_scene_mesh_extractor.gd")
 
 
 ## Expands `modules` across allowed Y-rotations (0/90/180/270 deg) and computes
@@ -49,6 +50,14 @@ static func build_from_modules(modules: Array, inferred_tags: Dictionary = {}) -
 		var has_inferred := inferred_tags.has(mod)
 		var mod_tags: PackedStringArray = inferred_tags[mod] if has_inferred else PackedStringArray()
 
+		var resolved_mesh: Mesh = mod.mesh
+		var resolved_scene: PackedScene = mod.scene
+		if resolved_mesh == null and resolved_scene != null and mod.extract_mesh_from_scene:
+			var extracted := SceneMeshExtractorScript.extract_array_mesh(resolved_scene)
+			if extracted != null:
+				resolved_mesh = extracted
+				resolved_scene = null
+
 		var rotations: Array[int] = [0]
 		if mod.allow_rotations:
 			rotations = [0, 1, 2, 3]
@@ -64,11 +73,12 @@ static func build_from_modules(modules: Array, inferred_tags: Dictionary = {}) -
 
 			proto.module_id = base_id
 			proto.mesh_name = base_id
-			proto.mesh = mod.mesh
-			proto.scene = mod.scene
+			proto.mesh = resolved_mesh
+			proto.scene = resolved_scene
 			proto.mesh_rotation = rot
 			proto.weight = maxf(mod.weight, 0.0001)
 			proto.is_empty = mod.is_empty
+			proto.cast_shadow = mod.cast_shadow
 			proto.constrain_to = normalize_constraint(mod.constrain_to)
 			proto.constrain_from = normalize_constraint(mod.constrain_from)
 
@@ -102,16 +112,30 @@ static func compute_valid_neighbors(protos: Array[WfcPrototype]) -> void:
 			pa.valid_neighbors[d] = PackedStringArray()
 			pa.valid_neighbor_indices[d] = PackedInt32Array()
 
+	var match_cache := {}
 	for i in count:
 		var pa := protos[i]
 		for d in 6:
 			var opp: int = OPPOSITE_DIR[d]
 			var tag_a := pa.get_face_tag(d)
+			var row_cache: Dictionary
+			if match_cache.has(tag_a):
+				row_cache = match_cache[tag_a]
+			else:
+				row_cache = {}
+				match_cache[tag_a] = row_cache
 			var names := PackedStringArray()
 			var indices := PackedInt32Array()
 			for j in count:
 				var pb := protos[j]
-				if sockets_match(tag_a, pb.get_face_tag(opp)):
+				var tag_b := pb.get_face_tag(opp)
+				var ok: bool
+				if row_cache.has(tag_b):
+					ok = row_cache[tag_b]
+				else:
+					ok = sockets_match(tag_a, tag_b)
+					row_cache[tag_b] = ok
+				if ok:
 					names.append(pb.id)
 					indices.append(j)
 			pa.valid_neighbors[d] = names
@@ -285,7 +309,10 @@ static func _extract_module_triangles(mod: WfcModule) -> Array[PackedVector3Arra
 static func _collect_scene_triangles(node: Node, parent_xform: Transform3D, out: Array[PackedVector3Array]) -> void:
 	var xform := parent_xform
 	if node is Node3D:
-		xform = parent_xform * (node as Node3D).transform
+		var n3 := node as Node3D
+		if not n3.visible:
+			return
+		xform = parent_xform * n3.transform
 	if node is MeshInstance3D:
 		var mi := node as MeshInstance3D
 		if mi.mesh != null:
@@ -296,6 +323,8 @@ static func _collect_scene_triangles(node: Node, parent_xform: Transform3D, out:
 
 static func _append_mesh_triangles(mesh: Mesh, xform: Transform3D, out: Array[PackedVector3Array]) -> void:
 	for surf_idx in mesh.get_surface_count():
+		if mesh is ArrayMesh and (mesh as ArrayMesh).surface_get_primitive_type(surf_idx) != Mesh.PRIMITIVE_TRIANGLES:
+			continue
 		var arrays := mesh.surface_get_arrays(surf_idx)
 		if arrays.is_empty():
 			continue

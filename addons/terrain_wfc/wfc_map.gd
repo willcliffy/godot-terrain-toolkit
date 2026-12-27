@@ -6,6 +6,10 @@ extends RefCounted
 const CellScript := preload("wfc_cell.gd")
 const ChunkScript := preload("wfc_chunk.gd")
 
+const DIR_POS_X := 0
+const DIR_NEG_Z := 1
+const DIR_NEG_X := 2
+const DIR_POS_Z := 3
 const DIR_POS_Y := 4
 const DIR_NEG_Y := 5
 
@@ -21,6 +25,12 @@ var word_count: int = 1
 var proto_weights: PackedFloat32Array = PackedFloat32Array()
 ## neighbor_masks[proto_idx][dir_idx] -> PackedInt32Array
 var neighbor_masks: Array = []
+## Fast 60-bit flat neighbor tables when proto_count <= 60 (fits in one 64-bit int).
+var use_u60: bool = false
+var neighbor_u60 := PackedInt64Array()
+## rev_neighbor_u60[target_proto * 6 + d] = bitmask of source protos allowing target_proto in dir d.
+var rev_neighbor_u60 := PackedInt64Array()
+var _active_protos_scratch := PackedInt32Array()
 
 var _cells: Array = []
 var _cell_positions: Array[Vector3i] = []
@@ -46,6 +56,9 @@ var _chunk_snapshot_masks: Array[PackedInt32Array] = []
 var _rng: RandomNumberGenerator = RandomNumberGenerator.new()
 
 var _role_masks: Dictionary = {}
+var _empty_indices := PackedInt32Array()
+var _pinned_masks: Dictionary = {} # cell_idx (int) -> PackedInt32Array
+var _pin_contradiction: bool = false
 var finished: bool = false
 var failed_cells: int = 0
 var total_retries: int = 0
@@ -58,8 +71,10 @@ func _init(
 	p_chunk_overlap: int,
 	p_seed: int,
 	p_max_retries: int = 16,
-	p_max_map_retries: int = 6
+	p_max_map_retries: int = 6,
+	p_pinned_cells: Dictionary = {}
 ) -> void:
+	CellScript.preinit_tables()
 	tileset = p_tileset
 	size = Vector3i(maxi(1, p_size.x), maxi(1, p_size.y), maxi(1, p_size.z))
 	chunk_size = Vector3i(maxi(1, p_chunk_size.x), maxi(1, p_chunk_size.y), maxi(1, p_chunk_size.z))
@@ -74,6 +89,7 @@ func _init(
 
 	_compile_tileset_tables()
 	_precompute_grid_topology()
+	_compile_pins(p_pinned_cells)
 	chunks = build_chunks(size, chunk_size, chunk_overlap)
 	for ch in chunks:
 		ch.bind_map(size, proto_count)
@@ -113,16 +129,29 @@ func _compile_tileset_tables() -> void:
 	if tileset == null or tileset.prototypes.is_empty():
 		proto_count = 0
 		word_count = 1
+		use_u60 = false
+		neighbor_u60 = PackedInt64Array()
+		rev_neighbor_u60 = PackedInt64Array()
 		return
 
 	tileset.ensure_indexed()
 	var protos := tileset.prototypes
 	proto_count = protos.size()
 	word_count = CellScript.word_count_for(proto_count)
+	use_u60 = proto_count > 0 and proto_count <= 60
+	_active_protos_scratch.resize(proto_count)
 
 	proto_weights.resize(proto_count)
 	neighbor_masks.clear()
 	neighbor_masks.resize(proto_count)
+	if use_u60:
+		neighbor_u60.resize(proto_count * 6)
+		neighbor_u60.fill(0)
+		rev_neighbor_u60.resize(proto_count * 6)
+		rev_neighbor_u60.fill(0)
+	else:
+		neighbor_u60 = PackedInt64Array()
+		rev_neighbor_u60 = PackedInt64Array()
 
 	for i in proto_count:
 		var p := protos[i]
@@ -134,46 +163,18 @@ func _compile_tileset_tables() -> void:
 			if p != null:
 				for nidx in p.valid_neighbor_indices[d]:
 					CellScript.set_bit(m, nidx)
+					if use_u60:
+						rev_neighbor_u60[nidx * 6 + d] |= (1 << i)
 			dirs[d] = m
+			if use_u60:
+				neighbor_u60[i * 6 + d] = m[0] | ((m[1] << 30) if word_count > 1 else 0)
 		neighbor_masks[i] = dirs
 
-	_build_boundary_role_masks()
-
-
-func _build_boundary_role_masks() -> void:
 	_role_masks.clear()
-	var protos := tileset.prototypes
-	var empty_indices := tileset.get_empty_indices()
-
-	for is_bottom in [false, true]:
-		for is_top in [false, true]:
-			var m := CellScript.make_full_mask(proto_count)
-			for i in proto_count:
-				var p := protos[i]
-				if p == null:
-					CellScript.clear_bit(m, i)
-					continue
-				if not is_bottom and "bottom" in p.constrain_to:
-					CellScript.clear_bit(m, i)
-					continue
-				if is_bottom and "bottom" in p.constrain_from:
-					CellScript.clear_bit(m, i)
-					continue
-				if not is_top and "top" in p.constrain_to:
-					CellScript.clear_bit(m, i)
-					continue
-				if is_top and "top" in p.constrain_from:
-					CellScript.clear_bit(m, i)
-					continue
-				if is_top and tileset.cap_top_with_empty and not empty_indices.is_empty():
-					if not _allows_any(p.valid_neighbor_indices[DIR_POS_Y], empty_indices):
-						CellScript.clear_bit(m, i)
-						continue
-				if is_bottom and tileset.cap_bottom_with_empty and not empty_indices.is_empty():
-					if not _allows_any(p.valid_neighbor_indices[DIR_NEG_Y], empty_indices):
-						CellScript.clear_bit(m, i)
-						continue
-			_role_masks[_role_key(is_bottom, is_top)] = m
+	_empty_indices = tileset.get_empty_indices()
+	var any_cap := tileset.cap_top_with_empty or tileset.cap_bottom_with_empty or tileset.cap_sides_with_empty
+	if any_cap and _empty_indices.is_empty():
+		push_warning("WfcMap: boundary empty-capping is enabled on WfcTileset, but no empty prototypes (is_empty = true) exist.")
 
 
 func _allows_any(indices: PackedInt32Array, targets: PackedInt32Array) -> bool:
@@ -183,14 +184,154 @@ func _allows_any(indices: PackedInt32Array, targets: PackedInt32Array) -> bool:
 	return false
 
 
-func _role_key(is_bottom: bool, is_top: bool) -> int:
-	return (1 if is_bottom else 0) | (2 if is_top else 0)
+func _role_key_for_pos(pos: Vector3i) -> int:
+	var bits := 0
+	if pos.y == 0:
+		bits |= 1
+	if pos.y == size.y - 1:
+		bits |= 2
+	if tileset != null and tileset.cap_sides_with_empty:
+		if pos.x == 0:
+			bits |= 4
+		if pos.x == size.x - 1:
+			bits |= 8
+		if pos.z == 0:
+			bits |= 16
+		if pos.z == size.z - 1:
+			bits |= 32
+	return bits
+
+
+func _get_boundary_role_mask(role_bits: int) -> PackedInt32Array:
+	if _role_masks.has(role_bits):
+		return _role_masks[role_bits]
+	var protos := tileset.prototypes
+	var is_bottom := (role_bits & 1) != 0
+	var is_top := (role_bits & 2) != 0
+	var is_neg_x := (role_bits & 4) != 0
+	var is_pos_x := (role_bits & 8) != 0
+	var is_neg_z := (role_bits & 16) != 0
+	var is_pos_z := (role_bits & 32) != 0
+	var has_empty := not _empty_indices.is_empty()
+
+	var m := CellScript.make_full_mask(proto_count)
+	for i in proto_count:
+		var p := protos[i]
+		if p == null:
+			CellScript.clear_bit(m, i)
+			continue
+		if not is_bottom and "bottom" in p.constrain_to:
+			CellScript.clear_bit(m, i)
+			continue
+		if is_bottom and "bottom" in p.constrain_from:
+			CellScript.clear_bit(m, i)
+			continue
+		if not is_top and "top" in p.constrain_to:
+			CellScript.clear_bit(m, i)
+			continue
+		if is_top and "top" in p.constrain_from:
+			CellScript.clear_bit(m, i)
+			continue
+		if has_empty:
+			if is_top and tileset.cap_top_with_empty and not _allows_any(p.valid_neighbor_indices[DIR_POS_Y], _empty_indices):
+				CellScript.clear_bit(m, i)
+				continue
+			if is_bottom and tileset.cap_bottom_with_empty and not _allows_any(p.valid_neighbor_indices[DIR_NEG_Y], _empty_indices):
+				CellScript.clear_bit(m, i)
+				continue
+			if tileset.cap_sides_with_empty:
+				if is_neg_x and not _allows_any(p.valid_neighbor_indices[DIR_NEG_X], _empty_indices):
+					CellScript.clear_bit(m, i)
+					continue
+				if is_pos_x and not _allows_any(p.valid_neighbor_indices[DIR_POS_X], _empty_indices):
+					CellScript.clear_bit(m, i)
+					continue
+				if is_neg_z and not _allows_any(p.valid_neighbor_indices[DIR_NEG_Z], _empty_indices):
+					CellScript.clear_bit(m, i)
+					continue
+				if is_pos_z and not _allows_any(p.valid_neighbor_indices[DIR_POS_Z], _empty_indices):
+					CellScript.clear_bit(m, i)
+					continue
+	_role_masks[role_bits] = m
+	return m
+
+
+func _get_boundary_mask_for_pos(pos: Vector3i) -> PackedInt32Array:
+	return _get_boundary_role_mask(_role_key_for_pos(pos))
 
 
 func get_initial_mask_for_y(y: int) -> PackedInt32Array:
-	var is_bottom := (y == 0)
-	var is_top := (y == size.y - 1)
-	return _role_masks[_role_key(is_bottom, is_top)]
+	var bits := (1 if y == 0 else 0) | (2 if y == size.y - 1 else 0)
+	return _get_boundary_role_mask(bits)
+
+
+func get_initial_mask_for_pos(pos: Vector3i) -> PackedInt32Array:
+	var idx := cell_index(pos)
+	if _pinned_masks.has(idx):
+		return _pinned_masks[idx]
+	return _get_boundary_mask_for_pos(pos)
+
+
+func _compile_pins(p_pinned_cells: Dictionary) -> void:
+	_pinned_masks.clear()
+	_pin_contradiction = false
+	if proto_count == 0 or p_pinned_cells.is_empty():
+		return
+	for key in p_pinned_cells:
+		if not (key is Vector3i):
+			continue
+		var pos: Vector3i = key
+		if not in_bounds(pos):
+			continue
+		var spec: Variant = p_pinned_cells[key]
+		var pin_mask := CellScript.make_empty_mask(word_count)
+		var matched := _resolve_pin_spec(spec, pin_mask)
+		if not matched:
+			push_warning("WfcMap: pin at %s matched no known prototypes (%s)." % [pos, str(spec)])
+			continue
+		var bmask := _get_boundary_mask_for_pos(pos)
+		var combined := CellScript.make_empty_mask(word_count)
+		var any_valid := false
+		for w in word_count:
+			var v := pin_mask[w] & bmask[w]
+			combined[w] = v
+			if v != 0:
+				any_valid = true
+		var idx := cell_index(pos)
+		_pinned_masks[idx] = combined
+		if not any_valid:
+			push_warning("WfcMap: pin at %s contradicts boundary constraints (zero valid prototypes)." % pos)
+			_pin_contradiction = true
+
+
+func _resolve_pin_spec(spec: Variant, out_mask: PackedInt32Array) -> bool:
+	if spec is int:
+		var pidx: int = spec
+		if pidx >= 0 and pidx < proto_count:
+			CellScript.set_bit(out_mask, pidx)
+			return true
+		return false
+	if spec is String or spec is StringName:
+		var s := String(spec)
+		var exact := tileset.get_prototype_index(s)
+		if exact >= 0:
+			CellScript.set_bit(out_mask, exact)
+			return true
+		var found := false
+		var protos := tileset.prototypes
+		for i in proto_count:
+			var p := protos[i]
+			if p != null and p.module_id == s:
+				CellScript.set_bit(out_mask, i)
+				found = true
+		return found
+	if spec is Array or spec is PackedStringArray or spec is PackedInt32Array:
+		var any := false
+		for elem in spec:
+			if _resolve_pin_spec(elem, out_mask):
+				any = true
+		return any
+	return false
 
 
 func cell_index(pos: Vector3i) -> int:
@@ -199,22 +340,32 @@ func cell_index(pos: Vector3i) -> int:
 
 func _reset_map(run_seed: int) -> void:
 	_rng.seed = run_seed
-	_cells.resize(_total_cells)
+	var reuse := (_cells.size() == _total_cells)
+	if not reuse:
+		_cells.resize(_total_cells)
 	for y in size.y:
-		var init_mask := get_initial_mask_for_y(y)
 		var y_off := y * _size_z
 		for z in _size_z:
 			for x in _size_x:
 				var idx := x + _size_x * (z + y_off)
-				_cells[idx] = CellScript.new(_cell_positions[idx], init_mask)
+				var pos := _cell_positions[idx]
+				var init_mask := get_initial_mask_for_pos(pos)
+				if reuse and _cells[idx] != null:
+					_cells[idx].set_mask(init_mask)
+				else:
+					_cells[idx] = CellScript.new(pos, init_mask)
 
 	current_chunk_index = 0
 	_chunk_prepared = false
 	_chunk_retries = 0
 	_chunk_snapshot_indices = PackedInt32Array()
 	_chunk_snapshot_masks.clear()
-	finished = (proto_count == 0 or chunks.is_empty())
-	failed_cells = 0
+	if _pin_contradiction:
+		finished = true
+		failed_cells = count_contradictions()
+	else:
+		finished = (proto_count == 0 or chunks.is_empty())
+		failed_cells = 0
 
 
 func in_bounds(pos: Vector3i) -> bool:
@@ -234,15 +385,21 @@ func get_cell(pos: Vector3i):
 func reset_cell(pos: Vector3i) -> void:
 	var cell = get_cell(pos)
 	if cell != null:
-		cell.set_mask(get_initial_mask_for_y(pos.y))
+		cell.set_mask(get_initial_mask_for_pos(pos))
 
 
-func solve_all() -> bool:
+func solve_all(cancel_state: Object = null) -> bool:
 	if proto_count == 0:
 		finished = true
 		return false
+	if _pin_contradiction:
+		finished = true
+		failed_cells = count_contradictions()
+		return false
 
 	while not finished:
+		if cancel_state != null and cancel_state.cancelled:
+			return false
 		_step_collapse_internal(false)
 
 	failed_cells = count_contradictions()
@@ -356,10 +513,10 @@ func _prepare_current_chunk(
 			for x in range(sx, ex):
 				for y in range(sy, ey):
 					var y_off := y * _size_z
-					var mask_y := get_initial_mask_for_y(y)
 					for z in range(sz, ez):
 						var idx := x + _size_x * (z + y_off)
-						_cells[idx].set_mask(mask_y)
+						var pos := _cell_positions[idx]
+						_cells[idx].set_mask(get_initial_mask_for_pos(pos))
 						_mark_dirty(idx, changed_out, track_changes, dirty_id, dirty_list)
 
 		var seeds: Array[int] = []

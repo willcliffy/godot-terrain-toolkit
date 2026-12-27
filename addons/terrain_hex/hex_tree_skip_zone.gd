@@ -28,6 +28,11 @@ func _get_configuration_warnings() -> PackedStringArray:
 	return warnings
 
 
+## Tight world-XZ AABB covering this skip zone's footprint.
+func influence_aabb() -> Rect2:
+	return world_aabb_xz(0.0)
+
+
 ## True when world point p=(x, z) falls inside this zone.
 func contains(p: Vector2) -> bool:
 	return _distance_to_core(p) <= 0.0
@@ -35,9 +40,13 @@ func contains(p: Vector2) -> bool:
 
 ## Returns an immutable plain-data snapshot for thread-safe background baking.
 func create_bake_snapshot() -> Dictionary:
+	var yaw := effective_yaw_rad()
 	return {
 		"shape": shape,
 		"center": center_world(),
 		"radius": radius,
 		"extents": extents,
+		"cos_yaw": cos(yaw),
+		"sin_yaw": sin(yaw),
+		"bounds": influence_aabb(),
 	}

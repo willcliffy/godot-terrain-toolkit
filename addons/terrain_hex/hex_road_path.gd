@@ -69,8 +69,31 @@ extends Path3D
 	set(value):
 		smoothing_passes = maxi(value, 0)
 		_notify()
+## Optional lower bound clamped on road elevation profiles before and after smoothing (`-INF` = unbounded).
+@export var min_height := -INF:
+	set(value):
+		min_height = value
+		update_configuration_warnings()
+		_notify()
+## Optional upper bound clamped on road elevation profiles before and after smoothing (`INF` = unbounded).
+@export var max_height := INF:
+	set(value):
+		max_height = value
+		update_configuration_warnings()
+		_notify()
 
 @export_group("Mesh")
+## Generates the visual road ribbon MeshInstance3D child. Disable for grading-only roads.
+@export var generate_mesh := true:
+	set(value):
+		if generate_mesh == value:
+			return
+		generate_mesh = value
+		if not generate_mesh:
+			_remesh_queued = false
+			_clear_road_mesh()
+		else:
+			_queue_remesh()
 ## Material for the ribbon. Null = a plain asphalt-gray StandardMaterial3D.
 ## UVs: u spans the width 0..1, v is arc length / texture_length.
 @export var road_material: Material:
@@ -109,6 +132,13 @@ var _flat_curve: Curve3D
 var _bounds := Rect2()
 var _profile := PackedFloat32Array()
 var _profile_len := 0.0
+var _query_pts := PackedVector2Array()
+var _query_offsets := PackedFloat32Array()
+var _seg_grid: Dictionary = {} # Vector2i -> PackedInt32Array of segment start indices
+const _SEG_GRID_CELL := 16.0
+const _SEG_GRID_INV := 1.0 / 16.0
+var _last_seg_p := Vector2.INF
+var _last_seg_res := Vector2(INF, 0.0)
 
 ## 1-entry memo of the last closest-offset query. The zone pipeline asks
 ## weight_at(p) and then target_height_at(p) for the SAME point (HexTerrain's
@@ -181,7 +211,10 @@ func weight_at(p: Vector2) -> float:
 	# Cheap reject: this runs per cell per chunk build across the whole terrain.
 	if not _bounds.grow(reach).has_point(p):
 		return 0.0
-	var d := _xz_distance(p)
+	var res := _closest_query_polyline(p)
+	var d := res.x
+	if d > reach:
+		return 0.0
 	if d <= half:
 		return 1.0
 	if falloff <= 0.0:
@@ -197,6 +230,9 @@ func target_height_at(p: Vector2) -> float:
 	_refresh_if_dirty()
 	if _profile.size() < 2 or _flat_curve == null:
 		return _constant_height()
+	var res := _closest_query_polyline(p)
+	if res.x < INF:
+		return _height_at_offset(res.y)
 	return _height_at_offset(_closest_offset(_to_plane(p)))
 
 
@@ -211,6 +247,12 @@ func center_world() -> Vector2:
 func influence_radius() -> float:
 	_refresh_if_dirty()
 	return _bounds.size.length() * 0.5 + road_width * 0.5 + falloff
+
+
+## Tight world-XZ AABB covering this road's bed and falloff shoulders.
+func influence_aabb() -> Rect2:
+	_refresh_if_dirty()
+	return _bounds.grow(road_width * 0.5 + falloff)
 
 
 # =====================================================================
@@ -255,36 +297,64 @@ func has_pending_remesh() -> bool:
 	return _remesh_queued
 
 
-## Returns an immutable plain-data snapshot (baked world polyline + profile) for thread-safe baking.
+## Returns an immutable plain-data snapshot (decimated world polyline + spatial segment grid + profile)
+## for thread-safe background baking.
 func create_bake_snapshot() -> Dictionary:
 	_refresh_if_dirty()
-	var world_pts := PackedVector2Array()
-	var offsets := PackedFloat32Array()
-	if _flat_curve != null:
-		var baked := _flat_curve.get_baked_points()
-		world_pts.resize(baked.size())
-		offsets.resize(baked.size())
-		var acc := 0.0
-		for i in baked.size():
-			var wp := to_global(baked[i])
-			var xz := Vector2(wp.x, wp.z)
-			world_pts[i] = xz
-			if i > 0:
-				acc += world_pts[i - 1].distance_to(xz)
-			offsets[i] = acc
+	var grid_copy: Dictionary = {}
+	for k in _seg_grid:
+		grid_copy[k] = (_seg_grid[k] as PackedInt32Array).duplicate()
 	return {
 		"kind": &"road",
-		"points": world_pts,
-		"offsets": offsets,
-		"total_len": offsets[offsets.size() - 1] if not offsets.is_empty() else 0.0,
+		"points": _query_pts.duplicate(),
+		"offsets": _query_offsets.duplicate(),
+		"seg_grid": grid_copy,
+		"seg_cell_inv": _SEG_GRID_INV,
+		"total_len": _query_offsets[_query_offsets.size() - 1] if not _query_offsets.is_empty() else 0.0,
 		"bounds": _bounds,
+		"influence_bounds": _bounds.grow(road_width * 0.5 + falloff),
 		"profile": _profile.duplicate(),
 		"profile_len": _profile_len,
 		"road_width": road_width,
 		"falloff": falloff,
 		"follow_terrain": follow_terrain,
 		"constant_height": _constant_height(),
+		"clear_foliage": true,
 	}
+
+
+## Fast O(1)-grid closest polyline query returning Vector2(distance, arc_offset).
+## Returns Vector2(INF, 0.0) when `p` falls in an empty grid cell outside reach.
+func _closest_query_polyline(p: Vector2) -> Vector2:
+	if p == _last_seg_p:
+		return _last_seg_res
+	_last_seg_p = p
+	var key := Vector2i(floori(p.x * _SEG_GRID_INV), floori(p.y * _SEG_GRID_INV))
+	var segs: PackedInt32Array = _seg_grid.get(key, PackedInt32Array())
+	if segs.is_empty():
+		_last_seg_res = Vector2(INF, 0.0)
+		return _last_seg_res
+	var best_d2 := INF
+	var best_off := 0.0
+	var px := p.x
+	var py := p.y
+	for seg_i in segs:
+		var a := _query_pts[seg_i]
+		var b := _query_pts[seg_i + 1]
+		var abx := b.x - a.x
+		var aby := b.y - a.y
+		var len2 := abx * abx + aby * aby
+		var t := 0.0
+		if len2 > 1e-12:
+			t = clampf(((px - a.x) * abx + (py - a.y) * aby) / len2, 0.0, 1.0)
+		var dx := px - (a.x + abx * t)
+		var dy := py - (a.y + aby * t)
+		var d2 := dx * dx + dy * dy
+		if d2 < best_d2:
+			best_d2 = d2
+			best_off = lerpf(_query_offsets[seg_i], _query_offsets[seg_i + 1], t)
+	_last_seg_res = Vector2(sqrt(best_d2), best_off)
+	return _last_seg_res
 
 
 func _refresh_if_dirty() -> void:
@@ -304,7 +374,23 @@ func _get_configuration_warnings() -> PackedStringArray:
 		warnings.append("Place HexRoadPath3D as a descendant of a HexTerrain node.")
 	if curve == null or curve.point_count < 2:
 		warnings.append("Assign a Curve3D with at least 2 points.")
+	if not is_nan(min_height) and not is_nan(max_height) and min_height > max_height:
+		warnings.append("min_height (%s) is greater than max_height (%s); height clamping bounds are inverted." % [min_height, max_height])
 	return warnings
+
+
+func _clamp_height(h: float) -> float:
+	var lo := min_height
+	var hi := max_height
+	if not is_nan(lo) and not is_nan(hi) and lo > hi:
+		var tmp := lo
+		lo = hi
+		hi = tmp
+	if not is_nan(lo) and h < lo:
+		h = lo
+	if not is_nan(hi) and h > hi:
+		h = hi
+	return h
 
 
 func _refresh_cache() -> void:
@@ -312,7 +398,11 @@ func _refresh_cache() -> void:
 	_bounds = Rect2()
 	_profile = PackedFloat32Array()
 	_profile_len = 0.0
+	_query_pts = PackedVector2Array()
+	_query_offsets = PackedFloat32Array()
+	_seg_grid.clear()
 	_last_query = Vector3.INF
+	_last_seg_p = Vector2.INF
 	if not is_inside_tree():
 		return
 	_dirty = false
@@ -330,15 +420,74 @@ func _refresh_cache() -> void:
 		pin.y = 0.0
 		pout.y = 0.0
 		_flat_curve.add_point(pos, pin, pout)
-	var first := true
-	for lp in _flat_curve.get_baked_points():
-		var wp := to_global(lp)
-		var xz := Vector2(wp.x, wp.z)
-		if first:
-			_bounds = Rect2(xz, Vector2.ZERO)
-			first = false
-		else:
-			_bounds = _bounds.expand(xz)
+
+	var baked := _flat_curve.get_baked_points()
+	var n_baked := baked.size()
+	if n_baked >= 2:
+		var raw_pts := PackedVector2Array()
+		var raw_offs := PackedFloat32Array()
+		raw_pts.resize(n_baked)
+		raw_offs.resize(n_baked)
+		var acc := 0.0
+		for i in n_baked:
+			var wp := to_global(baked[i])
+			var xz := Vector2(wp.x, wp.z)
+			raw_pts[i] = xz
+			if i == 0:
+				_bounds = Rect2(xz, Vector2.ZERO)
+			else:
+				_bounds = _bounds.expand(xz)
+				acc += raw_pts[i - 1].distance_to(xz)
+			raw_offs[i] = acc
+
+		# Decimate over-dense baked points while keeping chord error <= 0.05m and max segment <= 2.0m.
+		var qpts := PackedVector2Array()
+		var qoffs := PackedFloat32Array()
+		qpts.append(raw_pts[0])
+		qoffs.append(raw_offs[0])
+		var anchor_idx := 0
+		var max_chord_err2 := 0.05 * 0.05
+		var max_seg_len := 2.0
+		for i in range(1, n_baked - 1):
+			var seg_len := raw_offs[i] - raw_offs[anchor_idx]
+			var keep := seg_len >= max_seg_len
+			if not keep:
+				var a := raw_pts[anchor_idx]
+				var b := raw_pts[i + 1]
+				var ab := b - a
+				var ab2 := ab.length_squared()
+				var p := raw_pts[i]
+				var t := clampf((p - a).dot(ab) / ab2, 0.0, 1.0) if ab2 > 1e-12 else 0.0
+				if p.distance_squared_to(a + ab * t) > max_chord_err2:
+					keep = true
+			if keep:
+				qpts.append(raw_pts[i])
+				qoffs.append(raw_offs[i])
+				anchor_idx = i
+		qpts.append(raw_pts[n_baked - 1])
+		qoffs.append(raw_offs[n_baked - 1])
+		_query_pts = qpts
+		_query_offsets = qoffs
+
+		# Build coarse 16m 2D spatial grid mapping cell -> segment indices within reach (half + falloff).
+		var reach := road_width * 0.5 + falloff + 0.01
+		var tmp_grid: Dictionary = {}
+		for seg_i in _query_pts.size() - 1:
+			var a := _query_pts[seg_i]
+			var b := _query_pts[seg_i + 1]
+			var min_cx := floori((minf(a.x, b.x) - reach) * _SEG_GRID_INV)
+			var max_cx := floori((maxf(a.x, b.x) + reach) * _SEG_GRID_INV)
+			var min_cz := floori((minf(a.y, b.y) - reach) * _SEG_GRID_INV)
+			var max_cz := floori((maxf(a.y, b.y) + reach) * _SEG_GRID_INV)
+			for cx in range(min_cx, max_cx + 1):
+				for cz in range(min_cz, max_cz + 1):
+					var gkey := Vector2i(cx, cz)
+					var arr: Array = tmp_grid.get(gkey, [])
+					if arr.is_empty():
+						tmp_grid[gkey] = arr
+					arr.append(seg_i)
+		for gkey in tmp_grid:
+			_seg_grid[gkey] = PackedInt32Array(tmp_grid[gkey])
 	_profile_len = _flat_curve.get_baked_length()
 	if not follow_terrain or _terrain == null or _profile_len <= 0.0:
 		return
@@ -348,13 +497,15 @@ func _refresh_cache() -> void:
 	for i in n:
 		var lp: Vector3 = _flat_curve.sample_baked(_profile_len * float(i) / float(n - 1))
 		var wp := to_global(lp)
-		_profile[i] = _terrain.sample_base_height(Vector2(wp.x, wp.z))
+		_profile[i] = _clamp_height(_terrain.sample_base_height(Vector2(wp.x, wp.z)))
 	for _pass in smoothing_passes:
 		var prev := _profile[0]
 		for i in range(1, n - 1):
 			var cur := _profile[i]
 			_profile[i] = (prev + 2.0 * cur + _profile[i + 1]) * 0.25
 			prev = cur
+	for i in n:
+		_profile[i] = _clamp_height(_profile[i])
 
 
 ## Road height at arc-length offset `off`: lerped profile sample, or the
@@ -371,11 +522,39 @@ func _height_at_offset(off: float) -> float:
 ## The constant-mode target: `height`, snapped to HexTerrain's elevation step
 ## when snap_to_level (mirrors HexTerrain._zone_target's snapping).
 func _constant_height() -> float:
+	var h := _clamp_height(height)
 	if snap_to_level and _terrain != null:
 		var s: float = _terrain.step_height
 		if s > 0.0:
-			return round(height / s) * s
-	return height
+			var snapped := roundf(h / s) * s
+			var lo := min_height
+			var hi := max_height
+			if not is_nan(lo) and not is_nan(hi) and lo > hi:
+				var tmp := lo
+				lo = hi
+				hi = tmp
+			var has_lo := not is_nan(lo) and not is_inf(lo)
+			var has_hi := not is_nan(hi) and not is_inf(hi)
+			if (not has_lo or snapped >= lo - 1e-6) and (not has_hi or snapped <= hi + 1e-6):
+				return snapped
+			var min_step := ceilf(lo / s) * s if has_lo else -INF
+			var max_step := floorf(hi / s) * s if has_hi else INF
+			if min_step <= max_step + 1e-6:
+				return clampf(snapped, min_step, max_step)
+			return clampf(snapped, lo if has_lo else -INF, hi if has_hi else INF)
+	return h
+
+
+func _clear_road_mesh() -> void:
+	if _mesh_instance != null and is_instance_valid(_mesh_instance):
+		if _mesh_instance.get_parent() == self:
+			remove_child(_mesh_instance)
+		_mesh_instance.queue_free()
+	_mesh_instance = null
+	var existing := get_node_or_null("RoadMesh")
+	if existing != null and existing is MeshInstance3D:
+		remove_child(existing)
+		existing.queue_free()
 
 
 # =====================================================================
@@ -384,6 +563,9 @@ func _constant_height() -> float:
 # =====================================================================
 
 func _queue_remesh() -> void:
+	if not generate_mesh:
+		_clear_road_mesh()
+		return
 	if _remesh_queued:
 		return
 	_remesh_queued = true
@@ -393,6 +575,9 @@ func _queue_remesh() -> void:
 func _remesh() -> void:
 	_remesh_queued = false
 	if not is_inside_tree():
+		return
+	if not generate_mesh:
+		_clear_road_mesh()
 		return
 	if _mesh_instance == null:
 		_mesh_instance = MeshInstance3D.new()

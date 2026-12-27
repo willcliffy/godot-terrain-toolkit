@@ -121,26 +121,42 @@ func fill(origin: Vector3, spacing: float, dims: Vector3i, iso_level: float) -> 
 
 	var use_surface := surface_noise != null and surface_amplitude != 0.0
 	var use_detail := _detail_enabled()
+	var s_noise := surface_noise
+	var s_amp := surface_amplitude
+	var d_noise := detail_noise
+	var d_amp := detail_amplitude
+	var rad := radius
+	var inv_falloff := 1.0 / falloff
+	var ox := origin.x
+	var oy := origin.y
+	var oz := origin.z
+	var dx := dims.x
+	var dy := dims.y
+	var dz := dims.z
 	var out := PackedFloat32Array()
-	out.resize(dims.x * dims.y * dims.z)
+	out.resize(dx * dy * dz)
 	var has_solid := false
 	var has_air := false
 	var i := 0
-	for z in dims.z:
-		var wz := origin.z + z * spacing
-		for y in dims.y:
-			var wy := origin.y + y * spacing
-			for x in dims.x:
-				var p := Vector3(origin.x + x * spacing, wy, wz)
-				var r := p.length()
-				# At the exact center any direction works; use a fixed one.
-				var dir := p / r if r > 0.0 else Vector3.UP
-				var base := radius
+	for z in dz:
+		var wz := oz + float(z) * spacing
+		var wz2 := wz * wz
+		for y in dy:
+			var wy := oy + float(y) * spacing
+			var wyz2 := wy * wy + wz2
+			for x in dx:
+				var wx := ox + float(x) * spacing
+				var r := sqrt(wx * wx + wyz2)
+				var base := rad
 				if use_surface:
-					base += surface_amplitude * surface_noise.get_noise_3dv(dir * radius)
-				var d := (base - r) / falloff
+					if r > 0.0:
+						var scale_r := rad / r
+						base += s_amp * s_noise.get_noise_3d(wx * scale_r, wy * scale_r, wz * scale_r)
+					else:
+						base += s_amp * s_noise.get_noise_3d(0.0, rad, 0.0)
+				var d := (base - r) * inv_falloff
 				if use_detail:
-					d += detail_amplitude * detail_noise.get_noise_3dv(p)
+					d += d_amp * d_noise.get_noise_3d(wx, wy, wz)
 				out[i] = d
 				if d < iso_level:
 					has_air = true

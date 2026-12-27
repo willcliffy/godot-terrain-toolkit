@@ -13,6 +13,26 @@ extends Resource
 @abstract func sample_height(x: float, z: float) -> float
 
 
+## Batch-samples a regular `gw x gh` XZ grid starting at `(origin_x, origin_z)` with
+## spacing `(step_x, step_z)` in row-major order. Subclasses can override for fast paths.
+func sample_grid(
+	origin_x: float,
+	origin_z: float,
+	step_x: float,
+	step_z: float,
+	gw: int,
+	gh: int
+) -> PackedFloat32Array:
+	var out := PackedFloat32Array()
+	out.resize(gw * gh)
+	for zi in gh:
+		var wz := origin_z + float(zi) * step_z
+		var row := zi * gw
+		for xi in gw:
+			out[row + xi] = sample_height(origin_x + float(xi) * step_x, wz)
+	return out
+
+
 ## Estimates the terrain surface normal at `(x, z)` via central differences.
 func sample_normal(x: float, z: float, step: float = 0.5) -> Vector3:
 	var h_step := maxf(step, 0.001)

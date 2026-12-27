@@ -40,6 +40,13 @@ const WfcAdjacencyBuilderScript := preload("wfc_adjacency_builder.gd")
 			return
 		cap_bottom_with_empty = value
 		emit_changed()
+## When true, cells on the four horizontal perimeter edges (±X, ±Z) must allow an empty neighbor outward.
+@export var cap_sides_with_empty: bool = false:
+	set(value):
+		if cap_sides_with_empty == value:
+			return
+		cap_sides_with_empty = value
+		emit_changed()
 
 @export_group("Adjacency")
 ## Controls how `rebuild_from_modules()` builds face socket tags when called with default arguments.
@@ -147,6 +154,7 @@ func load_from_json(json_text: String) -> Error:
 		proto.mesh_rotation = posmod(int(entry.get("mesh_rotation", 0)), 4)
 		proto.weight = maxf(float(entry.get("weight", 1.0)), 0.0001)
 		proto.is_empty = proto_id == "p-1" or proto_id == "-1" or proto.mesh_name.is_empty()
+		proto.cast_shadow = bool(entry.get("cast_shadow", true))
 		if proto.is_empty:
 			has_empty = true
 

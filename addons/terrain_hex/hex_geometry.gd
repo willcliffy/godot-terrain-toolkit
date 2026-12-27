@@ -1,6 +1,9 @@
 @tool
 extends "hex_lattice.gd"
 
+const BiomeProfileScript := preload("hex_biome_profile.gd")
+const LodClipShader := preload("hex_lod_clip.gdshader")
+
 ## Elevation + mesh geometry — layer 2 of HexTerrain (see
 ## hex_lattice.gd for the file layout).
 ##
@@ -75,8 +78,24 @@ extends "hex_lattice.gd"
 		color_gradient = value
 		if color_gradient != null and not color_gradient.changed.is_connected(_on_gradient_resource_changed):
 			color_gradient.changed.connect(_on_gradient_resource_changed)
+		_terrain_lut_dirty = true
 		if is_inside_tree():
 			_rebuild_resident_meshes()
+## Optional reusable biome & terrain-styling resource controlling noise shaping
+## (ridge blending & radial frontier fade), palette overrides, regional tinting,
+## and water/shoreline coloring across sync and async paths.
+@export var biome_profile: HexBiomeProfile:
+	set(value):
+		if value == biome_profile:
+			return
+		if biome_profile != null and biome_profile.changed.is_connected(_on_biome_profile_changed):
+			biome_profile.changed.disconnect(_on_biome_profile_changed)
+		biome_profile = value
+		if biome_profile != null and not biome_profile.changed.is_connected(_on_biome_profile_changed):
+			biome_profile.changed.connect(_on_biome_profile_changed)
+		_invalidate_heights()
+		if is_inside_tree():
+			_rebuild()
 ## Triplanar tiling for ground_texture, in UV repeats per world unit. Material-
 ## only, so changing it is instant (no re-bake).
 @export var texture_scale := 0.1:
@@ -126,8 +145,21 @@ extends "hex_lattice.gd"
 ## (duck-typed) to avoid a circular preload with hex_flatten_zone.gd.
 var _zones: Array = []
 
-## One StandardMaterial3D shared by every chunk mesh.
+## One StandardMaterial3D shared by LOD 0 (and textured / single-LOD) chunk meshes.
 var _material: StandardMaterial3D
+
+## Per-LOD ShaderMaterials using hex_lod_clip.gdshader for untextured coarse LODs (lod >= 1).
+var _lod_materials: Dictionary = {} # int (lod) -> ShaderMaterial
+
+## Precomputed LUT for `color_gradient` so sync and async color sampling stay identical.
+var _terrain_lut: PackedColorArray = PackedColorArray()
+var _terrain_lut_dirty: bool = true
+
+## Lazily-refreshed spatial index over `_zones` (coarse XZ grid + per-zone AABBs).
+const _ZONE_GRID_CELL := 32.0
+var _zone_index_dirty: bool = true
+var _zone_entries: Array = [] # Array of {"zone": Node, "aabb": Rect2, "clear_foliage": bool}
+var _zone_grid: Dictionary = {} # Vector2i -> Array[int] (indices into _zone_entries)
 
 ## Memo for cell_height, keyed by cell coord. cell_height is the hottest pure
 ## function (noise sample + zone scan + possibly a road curve query) and corner
@@ -162,7 +194,11 @@ func _on_noise_resource_changed() -> void:
 
 
 func _on_gradient_resource_changed() -> void:
-	pass
+	_terrain_lut_dirty = true
+
+
+func _on_biome_profile_changed() -> void:
+	_invalidate_heights()
 
 
 ## Drop all memoized heights. MUST be called whenever anything cell_height
@@ -172,6 +208,7 @@ func _invalidate_heights() -> void:
 	_height_memo.clear()
 	_height_memo_warm.clear()
 	_zone_target_cache.clear()
+	_zone_index_dirty = true
 
 
 ## Ensure there is a noise resource: a default Perlin + fBM if unset.
@@ -214,9 +251,9 @@ func baked_level(coord: Vector2i) -> int:
 	var nat := quantize(base_noise(w))
 	if _zones.is_empty():
 		return nat
-	# Discrete levels can't blend; snap the whole core to the target's band.
+	# Discrete levels can't blend; snap the whole core to the blended target's band.
 	if _zone_blend(w) >= 0.5:
-		return level_for_height(_zone_target_at(_blend_zone, w))
+		return level_for_height(_blend_target)
 	return nat
 
 
@@ -238,7 +275,7 @@ func cell_height(coord: Vector2i) -> float:
 	if not _zones.is_empty():
 		var bw := _zone_blend(w)
 		if bw > 0.0:
-			h = lerpf(h, _zone_target_at(_blend_zone, w), bw)
+			h = lerpf(h, _blend_target, bw)
 	if _height_memo.size() >= _HEIGHT_MEMO_HALF:
 		_height_memo_warm = _height_memo
 		_height_memo = {}
@@ -246,11 +283,35 @@ func cell_height(coord: Vector2i) -> float:
 	return h
 
 
+## Evaluates both discrete level and continuous height for `coord` in one noise + zone pass.
+func _eval_cell_level_and_height(coord: Vector2i) -> Vector2:
+	var w := axial_to_world(coord.x, coord.y)
+	var n := base_noise(w)
+	var nat_level := quantize(n)
+	var r := float(levels) / 2.0
+	var h := clampf(n * float(levels), -r, r) * step_height
+	var lvl := nat_level
+	if not _zones.is_empty():
+		var bw := _zone_blend(w)
+		if bw > 0.0:
+			h = lerpf(h, _blend_target, bw)
+			if bw >= 0.5:
+				lvl = level_for_height(_blend_target)
+	if _height_memo.size() >= _HEIGHT_MEMO_HALF:
+		_height_memo_warm = _height_memo
+		_height_memo = {}
+	_height_memo[coord] = h
+	return Vector2(float(lvl), h)
+
+
 ## Overridable raw terrain sample. Consumers can subclass HexTerrain and
 ## override this method to shape the shared height source without copying the
 ## mesh, collision, or surface-query paths.
 func base_noise(w: Vector2) -> float:
-	return noise.get_noise_2d(w.x, w.y)          # ~[-1, 1]
+	var raw := noise.get_noise_2d(w.x, w.y)          # ~[-1, 1]
+	if biome_profile != null:
+		return biome_profile.shape_noise(raw, w)
+	return raw
 
 
 ## Raw noise-driven continuous height at world (x, z) — the unflattened terrain.
@@ -278,28 +339,90 @@ func level_for_height(h: float) -> int:
 # route through those two). Registration + scoped rebakes live in hex_terrain.gd.
 # =====================================================================
 
-## Winner of the last _zone_blend call (null when no zone reached the point).
-## Member-return rather than an allocated [zone, weight] pair: _zone_blend runs
-## per cell on every height-memo miss, so the per-call Array showed up in bakes.
-var _blend_zone = null
+## Continuous blended target height from the last `_zone_blend` call.
+## Member-return avoids per-call Array allocations in the hot height loop.
+var _blend_target: float = 0.0
 
 
-## The greatest blend weight of any zone at world point p (0 when none reach it),
-## leaving the winning zone in _blend_zone. One pass so the winning weight — for
-## roads a curve closest-point query — is never computed twice.
-func _zone_blend(p: Vector2) -> float:
-	_blend_zone = null
-	var best_w := 0.0
+func _invalidate_zone_index() -> void:
+	_zone_index_dirty = true
+
+
+func _ensure_zone_index() -> void:
+	if not _zone_index_dirty:
+		return
+	_zone_index_dirty = false
+	_zone_entries.clear()
+	_zone_grid.clear()
 	for z in _zones:
+		if not is_instance_valid(z) or not z.is_inside_tree():
+			continue
+		var aabb: Rect2
+		if z.has_method("influence_aabb"):
+			aabb = z.influence_aabb()
+		else:
+			var c: Vector2 = z.center_world()
+			var r: float = z.influence_radius()
+			aabb = Rect2(c.x - r, c.y - r, r * 2.0, r * 2.0)
+		var clears := true
+		if "clear_foliage" in z:
+			clears = bool(z.clear_foliage)
+		var idx := _zone_entries.size()
+		_zone_entries.append({
+			"zone": z,
+			"aabb": aabb,
+			"clear_foliage": clears,
+		})
+		var min_cx := floori(aabb.position.x / _ZONE_GRID_CELL)
+		var max_cx := floori((aabb.position.x + aabb.size.x) / _ZONE_GRID_CELL)
+		var min_cz := floori(aabb.position.y / _ZONE_GRID_CELL)
+		var max_cz := floori((aabb.position.y + aabb.size.y) / _ZONE_GRID_CELL)
+		for cx in range(min_cx, max_cx + 1):
+			for cz in range(min_cz, max_cz + 1):
+				var key := Vector2i(cx, cz)
+				if not _zone_grid.has(key):
+					_zone_grid[key] = [idx]
+				else:
+					(_zone_grid[key] as Array).append(idx)
+
+
+## Smooth multi-zone blend at world point `p`: returns the maximum weight across
+## overlapping zones (0 when none reach `p`) and writes the smooth quadratic-weighted
+## average target height into `_blend_target`. Uses the coarse XZ spatial index +
+## AABB early-out to avoid O(zones) scans per vertex/cell.
+func _zone_blend(p: Vector2) -> float:
+	_blend_target = 0.0
+	if _zones.is_empty():
+		return 0.0
+	_ensure_zone_index()
+	var cell_key := Vector2i(floori(p.x / _ZONE_GRID_CELL), floori(p.y / _ZONE_GRID_CELL))
+	var candidates = _zone_grid.get(cell_key)
+	if candidates == null:
+		return 0.0
+	var best_w := 0.0
+	var weight_sum := 0.0
+	var target_sum := 0.0
+	for idx: int in candidates:
+		var entry: Dictionary = _zone_entries[idx]
+		var aabb: Rect2 = entry["aabb"]
+		if not aabb.has_point(p):
+			continue
+		var z = entry["zone"]
 		var w: float = z.weight_at(p)
+		if w <= 0.0:
+			continue
 		if w > best_w:
 			best_w = w
-			_blend_zone = z
+		var qw := w * w
+		weight_sum += qw
+		target_sum += qw * _zone_target_at(z, p)
+	if weight_sum > 0.0:
+		_blend_target = target_sum / weight_sum
 	return best_w
 
 
 ## Resolve a zone's effective target height: its `height`, or the natural terrain
-## height at its center when `auto_height`, optionally snapped to a level.
+## height at its center when `auto_height`, optionally clamped and snapped to a level.
 func _zone_target(z) -> float:
 	if z.auto_height and _zone_target_cache.has(z):
 		return _zone_target_cache[z]
@@ -308,7 +431,9 @@ func _zone_target(z) -> float:
 		var c: Vector2 = z.center_world()
 		var cell := world_to_axial(c.x, c.y)
 		h = _noise_height_at(axial_to_world(cell.x, cell.y))
-	if z.snap_to_level:
+	if z.has_method("resolve_target_height"):
+		h = z.resolve_target_height(h, step_height)
+	elif z.snap_to_level:
 		h = round(h / step_height) * step_height
 	if z.auto_height:
 		_zone_target_cache[z] = h
@@ -323,12 +448,32 @@ func _zone_target_at(z, w: Vector2) -> float:
 	return _zone_target(z)
 
 
-## True when world point w is inside a flatten zone's flattened core (same
-## weight >= 0.5 threshold baked_level uses to snap terrain flat).
+## True when world point w is inside any flatten/road zone's flattened core.
 func _is_flattened(w: Vector2) -> bool:
 	if _zones.is_empty():
 		return false
 	return _zone_blend(w) >= 0.5
+
+
+## True when world point w is inside a foliage-clearing flatten zone or roadbed core.
+func _is_foliage_cleared(w: Vector2) -> bool:
+	if _zones.is_empty():
+		return false
+	_ensure_zone_index()
+	var cell_key := Vector2i(floori(w.x / _ZONE_GRID_CELL), floori(w.y / _ZONE_GRID_CELL))
+	var candidates = _zone_grid.get(cell_key)
+	if candidates == null:
+		return false
+	for idx: int in candidates:
+		var entry: Dictionary = _zone_entries[idx]
+		if not bool(entry["clear_foliage"]):
+			continue
+		var aabb: Rect2 = entry["aabb"]
+		if not aabb.has_point(w):
+			continue
+		if float(entry["zone"].weight_at(w)) >= 0.5:
+			return true
+	return false
 
 
 # =====================================================================
@@ -373,12 +518,19 @@ func _cell_corner_heights(coord: Vector2i) -> PackedFloat32Array:
 		_hs_scratch.fill(float(level_at(coord)) * step_height)
 		return _hs_scratch
 	var h := cell_height(coord)
-	for j in 6:
-		_nbr_scratch[j] = cell_height(coord + DIRECTIONS[j])
-	for k in 6:
-		# Same neighbor indices as smoothed_corner_height (and same summation
-		# order, so the two stay float-identical).
-		_hs_scratch[k] = (h + _nbr_scratch[(6 - k) % 6] + _nbr_scratch[(7 - k) % 6]) / 3.0
+	var n0 := cell_height(Vector2i(coord.x + 1, coord.y))
+	var n1 := cell_height(Vector2i(coord.x + 1, coord.y - 1))
+	var n2 := cell_height(Vector2i(coord.x, coord.y - 1))
+	var n3 := cell_height(Vector2i(coord.x - 1, coord.y))
+	var n4 := cell_height(Vector2i(coord.x - 1, coord.y + 1))
+	var n5 := cell_height(Vector2i(coord.x, coord.y + 1))
+	var inv3 := 1.0 / 3.0
+	_hs_scratch[0] = (h + n0 + n1) * inv3
+	_hs_scratch[1] = (h + n5 + n0) * inv3
+	_hs_scratch[2] = (h + n4 + n5) * inv3
+	_hs_scratch[3] = (h + n3 + n4) * inv3
+	_hs_scratch[4] = (h + n2 + n3) * inv3
+	_hs_scratch[5] = (h + n1 + n2) * inv3
 	return _hs_scratch
 
 
@@ -387,10 +539,23 @@ func _cell_corner_heights(coord: Vector2i) -> PackedFloat32Array:
 ## (the batch form of _macro_corner_height). Same shared scratch buffer.
 func _macro_corner_heights(p: Vector2i, L: Dictionary) -> PackedFloat32Array:
 	var h := cell_height(p)
-	for j in 6:
-		_nbr_scratch[j] = cell_height(p + _apply_lattice(L, DIRECTIONS[j]))
-	for k in 6:
-		_hs_scratch[k] = (h + _nbr_scratch[(6 - k) % 6] + _nbr_scratch[(7 - k) % 6]) / 3.0
+	var la: int = L.la
+	var lb: int = L.lb
+	var lc: int = L.lc
+	var ld: int = L.ld
+	var n0 := cell_height(Vector2i(p.x + la, p.y + lc))
+	var n1 := cell_height(Vector2i(p.x + la - lb, p.y + lc - ld))
+	var n2 := cell_height(Vector2i(p.x - lb, p.y - ld))
+	var n3 := cell_height(Vector2i(p.x - la, p.y - lc))
+	var n4 := cell_height(Vector2i(p.x - la + lb, p.y - lc + ld))
+	var n5 := cell_height(Vector2i(p.x + lb, p.y + ld))
+	var inv3 := 1.0 / 3.0
+	_hs_scratch[0] = (h + n0 + n1) * inv3
+	_hs_scratch[1] = (h + n5 + n0) * inv3
+	_hs_scratch[2] = (h + n4 + n5) * inv3
+	_hs_scratch[3] = (h + n3 + n4) * inv3
+	_hs_scratch[4] = (h + n2 + n3) * inv3
+	_hs_scratch[5] = (h + n1 + n2) * inv3
 	return _hs_scratch
 
 
@@ -402,21 +567,61 @@ func _macro_corner_heights(p: Vector2i, L: Dictionary) -> PackedFloat32Array:
 ## Bake a chunk's geometry into a fresh ArrayMesh, local to `origin` (world XZ
 ## of the chunk center, for float precision far from the world center).
 func bake_chunk_mesh(center: Vector2i, origin: Vector2, lod: int = 0) -> ArrayMesh:
+	return bake_chunk_geometry(center, origin, lod)["mesh"]
+
+
+## Bake a chunk's geometry and return `{"mesh": ArrayMesh, "playable_vert_count": int}`.
+## `playable_vert_count` marks where top/wall vertices end before downward border skirts,
+## allowing collision builders to exclude skirt triangles cleanly.
+func bake_chunk_geometry(center: Vector2i, origin: Vector2, lod: int = 0) -> Dictionary:
 	var buf := _MeshBuf.new()
 	if lod <= 0:
-		# Full-res path: per-cell top fan + (stepped) wall quads.
+		# Full-res path: pre-allocate top-fan buffers and emit indexed triangles.
 		var offs := corner_offsets(hex_size, 0.0)
-		for coord in chunk_cells(center):
-			_emit_cell(buf, coord, origin, offs)
+		var cells := chunk_cells(center)
+		var top_vcount := cells.size() * 18
+		buf.verts.resize(top_vcount)
+		buf.normals.resize(top_vcount)
+		buf.colors.resize(top_vcount)
+		var vi := 0
+		for coord in cells:
+			var cl := axial_to_world(coord.x, coord.y) - origin
+			var col := cell_color(coord)
+			vi = _emit_top_fan_indexed(buf, vi, cl, offs, _cell_corner_heights(coord), col)
+		if not smooth:
+			for coord in cells:
+				var cl := axial_to_world(coord.x, coord.y) - origin
+				var col := cell_color(coord)
+				var own_h := float(level_at(coord)) * step_height
+				for k in 6:
+					var n_h := float(level_at(coord + edge_neighbor_dir(k))) * step_height
+					if own_h <= n_h:
+						continue
+					var k1 := (k + 1) % 6
+					var a_top := Vector3(cl.x + offs[k].x, own_h, cl.y + offs[k].y)
+					var b_top := Vector3(cl.x + offs[k1].x, own_h, cl.y + offs[k1].y)
+					var a_bot := Vector3(a_top.x, n_h, a_top.z)
+					var b_bot := Vector3(b_top.x, n_h, b_top.z)
+					var mid := (offs[k] + offs[k1]) * 0.5
+					var outward := Vector3(mid.x, 0.0, mid.y)
+					_add_face(buf, col, a_top, a_bot, b_top, outward)
+					_add_face(buf, col, b_top, a_bot, b_bot, outward)
 	else:
-		# Coarse path: one smooth macro-hex per stride-lattice point. Always
-		# smooth (no walls) — point-sampling discrete bands at a coarse stride
-		# aliases badly; the continuous height downsamples cleanly.
+		# Coarse path: one smooth macro-hex per stride-lattice point.
 		var L := _lattice(lod)
 		var geom := _macro_geom(lod)
 		var offs := corner_offsets(geom.size, geom.theta)
-		for p in _macro_cells(center, lod):
-			_emit_macro_cell(buf, p, L, offs, origin)
+		var mcells := _macro_cells(center, lod)
+		var top_vcount := mcells.size() * 18
+		buf.verts.resize(top_vcount)
+		buf.normals.resize(top_vcount)
+		buf.colors.resize(top_vcount)
+		var vi := 0
+		for p in mcells:
+			var cl := axial_to_world(p.x, p.y) - origin
+			var col := cell_color(p)
+			vi = _emit_top_fan_indexed(buf, vi, cl, offs, _macro_corner_heights(p, L), col)
+	var playable_vert_count := buf.verts.size()
 	# Skirts only matter where LOD rings of different stride abut; skip them in
 	# single-LOD mode so the original frontier look is untouched.
 	if not lod_distances.is_empty():
@@ -429,7 +634,51 @@ func bake_chunk_mesh(center: Vector2i, origin: Vector2, lod: int = 0) -> ArrayMe
 		arrays[Mesh.ARRAY_NORMAL] = buf.normals
 		arrays[Mesh.ARRAY_COLOR] = buf.colors
 		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
-	return mesh
+	return {
+		"mesh": mesh,
+		"playable_vert_count": playable_vert_count,
+	}
+
+
+func _emit_top_fan_indexed(
+	buf: _MeshBuf,
+	vi: int,
+	cl: Vector2,
+	offs: PackedVector2Array,
+	hs: PackedFloat32Array,
+	col: Color
+) -> int:
+	var h0 := hs[0]
+	var h1 := hs[1]
+	var h2 := hs[2]
+	var h3 := hs[3]
+	var h4 := hs[4]
+	var h5 := hs[5]
+	var center_h := (h0 + h1 + h2 + h3 + h4 + h5) * (1.0 / 6.0)
+	var cx := cl.x
+	var cz := cl.y
+	var center_v := Vector3(cx, center_h, cz)
+	_cp_scratch[0] = Vector3(cx + offs[0].x, h0, cz + offs[0].y)
+	_cp_scratch[1] = Vector3(cx + offs[1].x, h1, cz + offs[1].y)
+	_cp_scratch[2] = Vector3(cx + offs[2].x, h2, cz + offs[2].y)
+	_cp_scratch[3] = Vector3(cx + offs[3].x, h3, cz + offs[3].y)
+	_cp_scratch[4] = Vector3(cx + offs[4].x, h4, cz + offs[4].y)
+	_cp_scratch[5] = Vector3(cx + offs[5].x, h5, cz + offs[5].y)
+	for k in 6:
+		var va := _cp_scratch[k]
+		var vb := _cp_scratch[(k + 1) % 6]
+		var nrm := (vb - center_v).cross(va - center_v).normalized()
+		buf.verts[vi] = center_v
+		buf.verts[vi + 1] = va
+		buf.verts[vi + 2] = vb
+		buf.normals[vi] = nrm
+		buf.normals[vi + 1] = nrm
+		buf.normals[vi + 2] = nrm
+		buf.colors[vi] = col
+		buf.colors[vi + 1] = col
+		buf.colors[vi + 2] = col
+		vi += 3
+	return vi
 
 
 ## Emit a hex top fan (center vertex = average of the six corners) and return
@@ -593,10 +842,27 @@ func _add_face(buf: _MeshBuf, col: Color, v0: Vector3, v1: Vector3, v2: Vector3,
 	add_face_static(buf.verts, buf.normals, buf.colors, col, v0, v1, v2, ref)
 
 
-## Overridable per-cell color seam. The default preserves the elevation ramp;
-## bounded-world consumers can supply biome palettes without copying emission.
+## Overridable per-cell color seam. The default preserves the elevation ramp
+## (and applies `biome_profile` palette, regional tint, and water/shoreline
+## coloring when attached); bounded-world consumers can still override it.
 func cell_color(coord: Vector2i) -> Color:
-	return _color_for_level(level_at(coord))
+	var lvl := level_at(coord)
+	var t := _level_t(lvl)
+	var terrain_lut := _get_terrain_gradient_lut()
+	if biome_profile != null:
+		var h := cell_height(coord) if smooth else float(lvl) * step_height
+		var w := axial_to_world(coord.x, coord.y)
+		return biome_profile.evaluate_color(t, h, w, terrain_lut)
+	if not terrain_lut.is_empty():
+		return BiomeProfileScript.sample_lut(terrain_lut, t)
+	return BiomeProfileScript.default_elevation_color(t)
+
+
+func _get_terrain_gradient_lut() -> PackedColorArray:
+	if _terrain_lut_dirty:
+		_terrain_lut = BiomeProfileScript.build_gradient_lut(color_gradient)
+		_terrain_lut_dirty = false
+	return _terrain_lut
 
 
 ## Color (vertex-color multiplier) for a cell's elevation level. Samples
@@ -607,12 +873,7 @@ static func color_for_level_value(level: int, num_levels: int, gradient: Gradien
 	var t := clampf((float(level) + r) / (2.0 * r), 0.0, 1.0) if r > 0.0 else 0.0
 	if gradient != null:
 		return gradient.sample(t)
-	var low := Color(0.05, 0.20, 0.05)
-	var mid := Color(0.22, 0.50, 0.16)
-	var high := Color(0.78, 0.70, 0.50)
-	if t < 0.5:
-		return low.lerp(mid, t * 2.0)
-	return mid.lerp(high, (t - 0.5) * 2.0)
+	return BiomeProfileScript.default_elevation_color(t)
 
 
 func _color_for_level(level: int) -> Color:
@@ -637,6 +898,26 @@ func get_material() -> StandardMaterial3D:
 	return _material
 
 
+## Returns the appropriate material for a chunk at `lod`:
+## - LOD 0, textured ground mode, or single-LOD mode use the standard material.
+## - Untextured multi-LOD coarse chunks (`lod >= 1`) use the per-LOD inner-clip
+##   shader material so coarse rings never poke through finer nearby chunks.
+func get_material_for_lod(lod: int) -> Material:
+	if lod <= 0 or ground_texture != null or lod_distances.is_empty():
+		return get_material()
+	var sm: ShaderMaterial = _lod_materials.get(lod)
+	if sm == null:
+		sm = ShaderMaterial.new()
+		sm.shader = LodClipShader
+		var base := get_material()
+		sm.set_shader_parameter("roughness_val", base.roughness)
+		sm.set_shader_parameter("metallic_val", base.metallic)
+		sm.set_shader_parameter("inner_clip_radius", 0.0)
+		sm.set_shader_parameter("viewer_xz", Vector2.ZERO)
+		_lod_materials[lod] = sm
+	return sm
+
+
 ## Apply texture + triplanar tiling to the shared material. Vertex colors always
 ## multiply the albedo (the gradient); the optional texture is world-triplanar so
 ## it tiles by global position and stays seamless across chunks.
@@ -649,6 +930,10 @@ func _refresh_material() -> void:
 	_material.uv1_triplanar = has_tex
 	_material.uv1_world_triplanar = has_tex
 	_material.uv1_scale = Vector3(texture_scale, texture_scale, texture_scale)
+	for sm: ShaderMaterial in _lod_materials.values():
+		if sm != null:
+			sm.set_shader_parameter("roughness_val", _material.roughness)
+			sm.set_shader_parameter("metallic_val", _material.metallic)
 
 
 # =====================================================================
@@ -665,36 +950,83 @@ func surface_height(x: float, z: float) -> float:
 	if not smooth:
 		return float(level_at(coord)) * step_height
 	var c := axial_to_world(coord.x, coord.y)   # cell center (x, z)
-	var offs := corner_offsets(hex_size, 0.0)
+	var offs := _plain_offsets if not _plain_offsets.is_empty() else corner_offsets(hex_size, 0.0)
 
 	var hs := _cell_corner_heights(coord)
-	var center_h := 0.0
-	for k in 6:
-		center_h += hs[k]
-	center_h /= 6.0
+	var center_h := (hs[0] + hs[1] + hs[2] + hs[3] + hs[4] + hs[5]) * (1.0 / 6.0)
 
 	# Fan sector: triangle k spans corners k..k+1 (corner k at 60k-30 degrees).
-	var deg := rad_to_deg(atan2(z - c.y, x - c.x))
-	var sector := int(floor((deg + 30.0) / 60.0))
+	var dx := x - c.x
+	var dz := z - c.y
+	var sector := int(floor((atan2(dz, dx) * (3.0 / PI)) + 0.5))
 	sector = ((sector % 6) + 6) % 6
 	var k1 := (sector + 1) % 6
 
-	# Barycentric weights of (x, z) in triangle [center, corner k, corner k+1].
+	# Equilateral sector: d00 = d11 = R^2, d01 = 0.5 * R^2, denom = 0.75 * R^4.
 	var v0 := offs[sector]
 	var v1 := offs[k1]
-	var v2 := Vector2(x, z) - c
-	var d00 := v0.dot(v0)
-	var d01 := v0.dot(v1)
-	var d11 := v1.dot(v1)
-	var d20 := v2.dot(v0)
-	var d21 := v2.dot(v1)
-	var denom := d00 * d11 - d01 * d01
-	if absf(denom) < 1e-9:
-		return center_h
-	var w1 := (d11 * d20 - d01 * d21) / denom
-	var w2 := (d00 * d21 - d01 * d20) / denom
-	var w0 := 1.0 - w1 - w2
-	return w0 * center_h + w1 * hs[sector] + w2 * hs[k1]
+	var d20 := dx * v0.x + dz * v0.y
+	var d21 := dx * v1.x + dz * v1.y
+	var inv_r2 := 1.0 / (hex_size * hex_size * 0.75)
+	var w1 := (d20 - 0.5 * d21) * inv_r2
+	var w2 := (d21 - 0.5 * d20) * inv_r2
+	return (1.0 - w1 - w2) * center_h + w1 * hs[sector] + w2 * hs[k1]
+
+
+## Local upward-pointing unit surface normal at world (x, z), matching the
+## drawn mesh triangle in smooth mode and returning Vector3.UP in stepped mode.
+func surface_normal(x: float, z: float) -> Vector3:
+	if not smooth:
+		return Vector3.UP
+	var coord := world_to_axial(x, z)
+	var c := axial_to_world(coord.x, coord.y)
+	var offs := _plain_offsets if not _plain_offsets.is_empty() else corner_offsets(hex_size, 0.0)
+	var hs := _cell_corner_heights(coord)
+	var center_h := (hs[0] + hs[1] + hs[2] + hs[3] + hs[4] + hs[5]) * (1.0 / 6.0)
+	var sector := int(floor((atan2(z - c.y, x - c.x) * (3.0 / PI)) + 0.5))
+	sector = ((sector % 6) + 6) % 6
+	var k1 := (sector + 1) % 6
+	var o1 := offs[k1]
+	var o2 := offs[sector]
+	var nrm := Vector3(o1.x, hs[k1] - center_h, o1.y).cross(Vector3(o2.x, hs[sector] - center_h, o2.y))
+	if nrm.length_squared() < 1e-12:
+		return Vector3.UP
+	if nrm.y < 0.0:
+		nrm = -nrm
+	return nrm.normalized()
+
+
+## Evaluates both `surface_height(x, z)` and `surface_normal(x, z)` in one lookup.
+## Returns Vector4(normal.x, normal.y, normal.z, height_y).
+func _surface_normal_and_height(x: float, z: float) -> Vector4:
+	var coord := world_to_axial(x, z)
+	if not smooth:
+		return Vector4(0.0, 1.0, 0.0, float(level_at(coord)) * step_height)
+	var c := axial_to_world(coord.x, coord.y)
+	var offs := _plain_offsets if not _plain_offsets.is_empty() else corner_offsets(hex_size, 0.0)
+	var hs := _cell_corner_heights(coord)
+	var center_h := (hs[0] + hs[1] + hs[2] + hs[3] + hs[4] + hs[5]) * (1.0 / 6.0)
+	var dx := x - c.x
+	var dz := z - c.y
+	var sector := int(floor((atan2(dz, dx) * (3.0 / PI)) + 0.5))
+	sector = ((sector % 6) + 6) % 6
+	var k1 := (sector + 1) % 6
+	var o2 := offs[sector]
+	var o1 := offs[k1]
+	var d20 := dx * o2.x + dz * o2.y
+	var d21 := dx * o1.x + dz * o1.y
+	var inv_r2 := 1.0 / (hex_size * hex_size * 0.75)
+	var w1 := (d20 - 0.5 * d21) * inv_r2
+	var w2 := (d21 - 0.5 * d20) * inv_r2
+	var h := (1.0 - w1 - w2) * center_h + w1 * hs[sector] + w2 * hs[k1]
+	var nrm := Vector3(o1.x, hs[k1] - center_h, o1.y).cross(Vector3(o2.x, hs[sector] - center_h, o2.y))
+	if nrm.length_squared() < 1e-12:
+		nrm = Vector3.UP
+	else:
+		if nrm.y < 0.0:
+			nrm = -nrm
+		nrm = nrm.normalized()
+	return Vector4(nrm.x, nrm.y, nrm.z, h)
 
 
 ## Ensures the terrain noise resource is initialized (creating the default Perlin fBM if unset).

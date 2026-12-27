@@ -41,6 +41,21 @@ extends Resource
 			return
 		is_empty = value
 		emit_changed()
+## Opt-in: flatten `scene` into a single ArrayMesh during adjacency building so it can
+## use MultiMeshInstance3D batching and trimesh collision instead of instantiating scene nodes.
+@export var extract_mesh_from_scene: bool = false:
+	set(value):
+		if extract_mesh_from_scene == value:
+			return
+		extract_mesh_from_scene = value
+		emit_changed()
+## Controls whether instances of this module cast shadows in MultiMesh batches.
+@export var cast_shadow: bool = true:
+	set(value):
+		if cast_shadow == value:
+			return
+		cast_shadow = value
+		emit_changed()
 
 @export_group("Face Sockets")
 @export var pos_x: String = "":

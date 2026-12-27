@@ -2,11 +2,11 @@
 class_name HexZone3D
 extends Node3D
 
-## Shared base class for circular or axis-aligned rectangular world-XZ zones
+## Shared base class for circular or oriented rectangular world-XZ zones
 ## attached under a HexTerrain node (HexFlattenZone3D and HexTreeSkipZone3D).
 ##
 ## Discovers its owning ancestor HexTerrain on entering the tree and notifies it
-## whenever shape/size properties or global transform change.
+## whenever shape/size/orientation properties or global transform change.
 
 enum Shape { CIRCLE, RECT }
 
@@ -20,10 +20,17 @@ enum Shape { CIRCLE, RECT }
 	set(value):
 		radius = maxf(value, 0.0)
 		_notify()
-## RECT: half-extents on X/Z in world units.
+## RECT: half-extents on local X/Z in world units.
 @export var extents := Vector2(20.0, 20.0):
 	set(value):
 		extents = Vector2(maxf(value.x, 0.0), maxf(value.y, 0.0))
+		_notify()
+## RECT: additional yaw rotation around +Y in degrees (combined with node Y rotation).
+@export_range(-180.0, 180.0, 0.1, "suffix:deg") var yaw_degrees := 0.0:
+	set(value):
+		if is_equal_approx(yaw_degrees, value):
+			return
+		yaw_degrees = value
 		_notify()
 
 ## Owning ancestor HexTerrain node, or null when unparented.
@@ -89,6 +96,27 @@ func center_world() -> Vector2:
 	return Vector2(global_position.x, global_position.z)
 
 
+## Effective yaw angle around +Y in radians (`yaw_degrees` plus node Y rotation).
+func effective_yaw_rad() -> float:
+	var node_yaw := global_rotation.y if is_inside_tree() else rotation.y
+	return deg_to_rad(yaw_degrees) + node_yaw
+
+
+## Tight world-XZ axis-aligned bounding box of this zone, expanded by `pad`.
+func world_aabb_xz(pad: float = 0.0) -> Rect2:
+	var c := center_world()
+	var p := maxf(pad, 0.0)
+	if shape == Shape.CIRCLE:
+		var r := radius + p
+		return Rect2(c.x - r, c.y - r, r * 2.0, r * 2.0)
+	var yaw := effective_yaw_rad()
+	var cy := absf(cos(yaw))
+	var sy := absf(sin(yaw))
+	var hx := cy * extents.x + sy * extents.y + p
+	var hz := sy * extents.x + cy * extents.y + p
+	return Rect2(c.x - hx, c.y - hz, hx * 2.0, hz * 2.0)
+
+
 ## Outer reach from `center_world()`; overridden when falloff applies.
 func influence_radius() -> float:
 	if shape == Shape.CIRCLE:
@@ -101,6 +129,17 @@ func _distance_to_core(p: Vector2) -> float:
 	var c := center_world()
 	if shape == Shape.CIRCLE:
 		return maxf(c.distance_to(p) - radius, 0.0)
-	var dx := maxf(absf(p.x - c.x) - extents.x, 0.0)
-	var dz := maxf(absf(p.y - c.y) - extents.y, 0.0)
-	return Vector2(dx, dz).length()
+	var d := p - c
+	var yaw := effective_yaw_rad()
+	var lx := d.x
+	var lz := d.y
+	if not is_zero_approx(yaw):
+		var cy := cos(yaw)
+		var sy := sin(yaw)
+		# Inverse of Basis(Vector3.UP, yaw):
+		# world = (lx * cos + lz * sin, -lx * sin + lz * cos)
+		lx = d.x * cy - d.y * sy
+		lz = d.x * sy + d.y * cy
+	var qx := maxf(absf(lx) - extents.x, 0.0)
+	var qz := maxf(absf(lz) - extents.y, 0.0)
+	return Vector2(qx, qz).length()

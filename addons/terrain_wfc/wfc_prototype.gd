@@ -13,6 +13,7 @@ extends Resource
 @export_range(0, 3, 1) var mesh_rotation: int = 0
 @export var weight: float = 1.0
 @export var is_empty: bool = false
+@export var cast_shadow: bool = true
 
 @export_group("Face Sockets")
 @export var pos_x: String = ""
