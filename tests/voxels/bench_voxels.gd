@@ -125,3 +125,104 @@ func bench_density_and_cpu_march_micro() -> void:
 		var g := planet.fill(Vector3(484.0, -16.0, -16.0), 1.0, dims, 0.0)
 		assert(not g.is_empty())
 	, 1, 5)
+
+	# Planet density without detail noise (isolates surface_noise vs detail_noise cost)
+	var planet_nodetail := VoxelPlanetDensity.new()
+	planet_nodetail.radius = 500.0
+	planet_nodetail.surface_amplitude = 24.0
+	planet_nodetail.falloff = 12.0
+	planet_nodetail.surface_noise = snoise
+	measure_callable("voxels_planet_fill_nodetail_35", func() -> void:
+		var g := planet_nodetail.fill(Vector3(484.0, -16.0, -16.0), 1.0, dims, 0.0)
+		assert(not g.is_empty())
+	, 1, 5)
+
+	# 2D heightmap density fill
+	var hmd := VoxelHeightmapDensity.new()
+	var hnoise := FastNoiseLite.new()
+	hnoise.seed = 321
+	hnoise.frequency = 0.02
+	hmd.noise = hnoise
+	hmd.amplitude = 16.0
+	measure_callable("voxels_heightmap_fill_35cubed", func() -> void:
+		var g := hmd.fill(Vector3(-1.0, -16.0, -1.0), 1.0, dims, 0.0)
+		assert(not g.is_empty())
+	, 1, 5)
+
+
+func bench_planet_mid_mesh_and_spherical_streaming() -> void:
+	var MidMeshBuilder := preload("res://addons/terrain_voxels/planet/mid_mesh_builder.gd")
+
+	var planet := VoxelPlanetDensity.new()
+	planet.radius = 500.0
+	planet.surface_amplitude = 24.0
+	planet.falloff = 12.0
+	var snoise := FastNoiseLite.new()
+	snoise.seed = 777
+	snoise.frequency = 0.008
+	snoise.fractal_octaves = 4
+	planet.surface_noise = snoise
+
+	# 1. Planet cube-sphere MidMeshBuilder.build() at default grid = 64
+	measure_callable("voxels_planet_mid_mesh_64", func() -> void:
+		var arrays := MidMeshBuilder.build(planet, 64)
+		assert(not arrays.is_empty())
+	, 1, 3)
+
+	# 2. Spherical streaming burst + per-frame covered_radius() benchmark
+	var settings := VoxelTerrainSettings.new()
+	settings.density = planet
+	settings.chunk_voxels = 16
+	settings.voxel_size = 2.0
+	settings.view_distance = 3
+	settings.collision_distance = 2
+	settings.collision_stride = 2
+	settings.streaming_shape = VoxelTerrainSettings.StreamingShape.SPHERICAL
+
+	var pivot := Node3D.new()
+	pivot.position = Vector3(500.0, 0.0, 0.0)
+	scene_root.add_child(pivot)
+
+	var terrain := VoxelTerrain.new()
+	terrain.settings = settings
+	terrain.viewer = pivot
+	terrain.generate_collision = true
+	var loaded := [0]
+	terrain.chunk_loaded.connect(func(_k: Vector3i, has_geo: bool):
+		if has_geo:
+			loaded[0] += 1
+	)
+	scene_root.add_child(terrain)
+
+	var frame_samples: Array[float] = []
+	var t_wall0 := Time.get_ticks_usec()
+	var deadline := Time.get_ticks_msec() + 30000
+	var settled := false
+	var last_usec := t_wall0
+	while Time.get_ticks_msec() < deadline:
+		await tree.process_frame
+		var now_usec := Time.get_ticks_usec()
+		frame_samples.append(float(now_usec - last_usec) / 1000.0)
+		last_usec = now_usec
+		if loaded[0] > 0 and terrain.is_idle():
+			settled = true
+			break
+	var wall_ms := float(Time.get_ticks_usec() - t_wall0) / 1000.0
+	assert(settled, "spherical voxel burst settled")
+	record_samples("voxels_spherical_burst", frame_samples, {
+		"wall_ms": snappedf(wall_ms, 0.01),
+		"chunks": loaded[0],
+	})
+
+	# 3. Measure covered_radius() per-frame cost (called every frame by NearRepresentation)
+	var acc := [0.0]
+	measure_callable("voxels_covered_radius_1000", func() -> void:
+		var s := 0.0
+		for i in 1000:
+			s += terrain.covered_radius(Vector3(500.0 + float(i % 7) * 0.5, 0.0, 0.0))
+		acc[0] = s
+	, 1, 5)
+
+	terrain.queue_free()
+	pivot.queue_free()
+	await wait_frames(2)

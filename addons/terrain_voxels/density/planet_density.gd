@@ -138,31 +138,114 @@ func fill(origin: Vector3, spacing: float, dims: Vector3i, iso_level: float) -> 
 	var has_solid := false
 	var has_air := false
 	var i := 0
-	for z in dz:
-		var wz := oz + float(z) * spacing
-		var wz2 := wz * wz
-		for y in dy:
-			var wy := oy + float(y) * spacing
-			var wyz2 := wy * wy + wz2
-			for x in dx:
-				var wx := ox + float(x) * spacing
-				var r := sqrt(wx * wx + wyz2)
-				var base := rad
-				if use_surface:
-					if r > 0.0:
-						var scale_r := rad / r
-						base += s_amp * s_noise.get_noise_3d(wx * scale_r, wy * scale_r, wz * scale_r)
+	var ex := ox + float(dx - 1) * spacing
+	var ey := oy + float(dy - 1) * spacing
+	var ez := oz + float(dz - 1) * spacing
+	var may_hit_origin := (minf(ox, ex) <= 0.0 and maxf(ox, ex) >= 0.0) \
+		and (minf(oy, ey) <= 0.0 and maxf(oy, ey) >= 0.0) \
+		and (minf(oz, ez) <= 0.0 and maxf(oz, ez) >= 0.0)
+
+	if use_surface and use_detail and not may_hit_origin:
+		for z in dz:
+			var wz := oz + float(z) * spacing
+			var wz2 := wz * wz
+			for y in dy:
+				var wy := oy + float(y) * spacing
+				var wyz2 := wy * wy + wz2
+				var wx := ox
+				for x in dx:
+					var r := sqrt(wx * wx + wyz2)
+					var scale_r := rad / r
+					var base := rad + s_amp * s_noise.get_noise_3d(wx * scale_r, wy * scale_r, wz * scale_r)
+					var d := (base - r) * inv_falloff + d_amp * d_noise.get_noise_3d(wx, wy, wz)
+					out[i] = d
+					if d < iso_level:
+						has_air = true
 					else:
-						base += s_amp * s_noise.get_noise_3d(0.0, rad, 0.0)
-				var d := (base - r) * inv_falloff
-				if use_detail:
-					d += d_amp * d_noise.get_noise_3d(wx, wy, wz)
-				out[i] = d
-				if d < iso_level:
-					has_air = true
-				else:
-					has_solid = true
-				i += 1
+						has_solid = true
+					i += 1
+					wx += spacing
+	elif use_surface and not use_detail and not may_hit_origin:
+		for z in dz:
+			var wz := oz + float(z) * spacing
+			var wz2 := wz * wz
+			for y in dy:
+				var wy := oy + float(y) * spacing
+				var wyz2 := wy * wy + wz2
+				var wx := ox
+				for x in dx:
+					var r := sqrt(wx * wx + wyz2)
+					var scale_r := rad / r
+					var d := (rad + s_amp * s_noise.get_noise_3d(wx * scale_r, wy * scale_r, wz * scale_r) - r) * inv_falloff
+					out[i] = d
+					if d < iso_level:
+						has_air = true
+					else:
+						has_solid = true
+					i += 1
+					wx += spacing
+	elif not use_surface and use_detail:
+		for z in dz:
+			var wz := oz + float(z) * spacing
+			var wz2 := wz * wz
+			for y in dy:
+				var wy := oy + float(y) * spacing
+				var wyz2 := wy * wy + wz2
+				var wx := ox
+				for x in dx:
+					var r := sqrt(wx * wx + wyz2)
+					var d := (rad - r) * inv_falloff + d_amp * d_noise.get_noise_3d(wx, wy, wz)
+					out[i] = d
+					if d < iso_level:
+						has_air = true
+					else:
+						has_solid = true
+					i += 1
+					wx += spacing
+	elif not use_surface and not use_detail:
+		for z in dz:
+			var wz := oz + float(z) * spacing
+			var wz2 := wz * wz
+			for y in dy:
+				var wy := oy + float(y) * spacing
+				var wyz2 := wy * wy + wz2
+				var wx := ox
+				for x in dx:
+					var d := (rad - sqrt(wx * wx + wyz2)) * inv_falloff
+					out[i] = d
+					if d < iso_level:
+						has_air = true
+					else:
+						has_solid = true
+					i += 1
+					wx += spacing
+	else:
+		for z in dz:
+			var wz := oz + float(z) * spacing
+			var wz2 := wz * wz
+			for y in dy:
+				var wy := oy + float(y) * spacing
+				var wyz2 := wy * wy + wz2
+				var wx := ox
+				for x in dx:
+					var r := sqrt(wx * wx + wyz2)
+					var base := rad
+					if use_surface:
+						if r > 0.0:
+							var scale_r := rad / r
+							base += s_amp * s_noise.get_noise_3d(wx * scale_r, wy * scale_r, wz * scale_r)
+						else:
+							base += s_amp * s_noise.get_noise_3d(0.0, rad, 0.0)
+					var d := (base - r) * inv_falloff
+					if use_detail:
+						d += d_amp * d_noise.get_noise_3d(wx, wy, wz)
+					out[i] = d
+					if d < iso_level:
+						has_air = true
+					else:
+						has_solid = true
+					i += 1
+					wx += spacing
 	if not (has_air and has_solid):
 		return PackedFloat32Array()
 	return out

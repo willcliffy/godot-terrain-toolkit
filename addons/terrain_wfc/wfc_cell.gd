@@ -79,6 +79,31 @@ func set_bits60(new_bits: int) -> void:
 		collapsed_index = -1
 
 
+## Syncs cached fields from flat WfcMap arrays without re-running popcount/CTZ.
+func sync_from_u60(new_bits: int, new_entropy: int, new_collapsed: int) -> void:
+	bits60 = new_bits
+	entropy = new_entropy
+	collapsed_index = new_collapsed
+	mask[0] = new_bits & 0x3FFFFFFF
+	if mask.size() > 1:
+		mask[1] = new_bits >> 30
+
+
+## Syncs cached fields from flat 60-bit multi-word WfcMap storage.
+func sync_from_mw60(mw_arr: PackedInt64Array, base_w: int, wc60: int, new_entropy: int, new_collapsed: int) -> void:
+	entropy = new_entropy
+	collapsed_index = new_collapsed
+	var m_size := mask.size()
+	for w60 in wc60:
+		var word := mw_arr[base_w + w60]
+		var m_idx := w60 * 2
+		if m_idx < m_size:
+			mask[m_idx] = word & 0x3FFFFFFF
+		if m_idx + 1 < m_size:
+			mask[m_idx + 1] = word >> 30
+	bits60 = mw_arr[base_w] if wc60 == 1 else 0
+
+
 func is_collapsed() -> bool:
 	return entropy == 1
 

@@ -178,6 +178,7 @@ static func infer_face_signatures_from_meshes(
 ) -> Dictionary:
 	var half := cell_size * 0.5
 	var step := maxf(tolerance, 0.002)
+	var inv_step := 1.0 / step
 	var result := {}
 
 	for item in modules:
@@ -191,19 +192,77 @@ static func infer_face_signatures_from_meshes(
 			result[mod] = tags
 			continue
 
-		var triangles := _extract_module_triangles(mod)
-		if triangles.is_empty():
+		var tri_verts := _extract_module_triangles_flat(mod)
+		if tri_verts.is_empty():
 			for d in 6:
 				tags[d] = "mesh_empty"
 			result[mod] = tags
 			continue
 
+		# Single pass over all triangles classifying boundary edges for all 6 faces at once.
+		var face_has_cap: Array[bool] = [false, false, false, false, false, false]
+		var face_cap_edges: Array = [{}, {}, {}, {}, {}, {}]
+		var face_wall_edges: Array = [{}, {}, {}, {}, {}, {}]
+		var hx := half.x
+		var hy := half.y
+		var hz := half.z
+		var v_total := tri_verts.size()
+		for bi in range(0, v_total, 3):
+			var v0 := tri_verts[bi]
+			var v1 := tri_verts[bi + 1]
+			var v2 := tri_verts[bi + 2]
+
+			# +X (dir 0): u = -z, v = y
+			var on0 := absf(v0.x - hx) <= tolerance
+			var on1 := absf(v1.x - hx) <= tolerance
+			var on2 := absf(v2.x - hx) <= tolerance
+			if (on0 and on1) or (on1 and on2) or (on2 and on0):
+				_accumulate_face_tri(0, on0, on1, on2, -v0.z, v0.y, -v1.z, v1.y, -v2.z, v2.y, inv_step, face_has_cap, face_cap_edges, face_wall_edges)
+
+			# -Z (dir 1): u = -x, v = y
+			on0 = absf(v0.z + hz) <= tolerance
+			on1 = absf(v1.z + hz) <= tolerance
+			on2 = absf(v2.z + hz) <= tolerance
+			if (on0 and on1) or (on1 and on2) or (on2 and on0):
+				_accumulate_face_tri(1, on0, on1, on2, -v0.x, v0.y, -v1.x, v1.y, -v2.x, v2.y, inv_step, face_has_cap, face_cap_edges, face_wall_edges)
+
+			# -X (dir 2): u = z, v = y
+			on0 = absf(v0.x + hx) <= tolerance
+			on1 = absf(v1.x + hx) <= tolerance
+			on2 = absf(v2.x + hx) <= tolerance
+			if (on0 and on1) or (on1 and on2) or (on2 and on0):
+				_accumulate_face_tri(2, on0, on1, on2, v0.z, v0.y, v1.z, v1.y, v2.z, v2.y, inv_step, face_has_cap, face_cap_edges, face_wall_edges)
+
+			# +Z (dir 3): u = x, v = y
+			on0 = absf(v0.z - hz) <= tolerance
+			on1 = absf(v1.z - hz) <= tolerance
+			on2 = absf(v2.z - hz) <= tolerance
+			if (on0 and on1) or (on1 and on2) or (on2 and on0):
+				_accumulate_face_tri(3, on0, on1, on2, v0.x, v0.y, v1.x, v1.y, v2.x, v2.y, inv_step, face_has_cap, face_cap_edges, face_wall_edges)
+
+			# +Y (dir 4): u = x, v = z
+			on0 = absf(v0.y - hy) <= tolerance
+			on1 = absf(v1.y - hy) <= tolerance
+			on2 = absf(v2.y - hy) <= tolerance
+			if (on0 and on1) or (on1 and on2) or (on2 and on0):
+				_accumulate_face_tri(4, on0, on1, on2, v0.x, v0.z, v1.x, v1.z, v2.x, v2.z, inv_step, face_has_cap, face_cap_edges, face_wall_edges)
+
+			# -Y (dir 5): u = x, v = z
+			on0 = absf(v0.y + hy) <= tolerance
+			on1 = absf(v1.y + hy) <= tolerance
+			on2 = absf(v2.y + hy) <= tolerance
+			if (on0 and on1) or (on1 and on2) or (on2 and on0):
+				_accumulate_face_tri(5, on0, on1, on2, v0.x, v0.z, v1.x, v1.z, v2.x, v2.z, inv_step, face_has_cap, face_cap_edges, face_wall_edges)
+
 		for d in 4:
-			var sig := _build_horizontal_face_signature(triangles, d, half, tolerance, step)
-			if sig.is_empty():
+			var has_cap: bool = face_has_cap[d]
+			var cap_edges := _canonical_boundary_edges_v4(face_cap_edges[d])
+			var wall_edges: Array = (face_wall_edges[d] as Dictionary).keys()
+			if not has_cap and wall_edges.is_empty():
 				tags[d] = "mesh_empty"
 			else:
-				var sig_mirror := _build_horizontal_face_signature(triangles, d, half, tolerance, step, true)
+				var sig := _format_face_sig(has_cap, cap_edges, wall_edges, false, 0)
+				var sig_mirror := _format_face_sig(has_cap, cap_edges, wall_edges, true, 0)
 				if sig == sig_mirror:
 					tags[d] = "mesh_%s" % _short_hash(sig)
 				else:
@@ -214,7 +273,31 @@ static func infer_face_signatures_from_meshes(
 					tags[d] = "mesh_%s%s" % [pair_id, suffix]
 
 		for d in [DIR_POS_Y, DIR_NEG_Y]:
-			tags[d] = _build_vertical_face_tag(triangles, d, half, tolerance, step)
+			var has_cap: bool = face_has_cap[d]
+			var cap_edges := _canonical_boundary_edges_v4(face_cap_edges[d])
+			var wall_edges: Array = (face_wall_edges[d] as Dictionary).keys()
+			if not has_cap and wall_edges.is_empty():
+				tags[d] = "mesh_empty"
+			else:
+				var rots: Array[String] = [
+					_format_face_sig(has_cap, cap_edges, wall_edges, false, 0),
+					_format_face_sig(has_cap, cap_edges, wall_edges, false, 1),
+					_format_face_sig(has_cap, cap_edges, wall_edges, false, 2),
+					_format_face_sig(has_cap, cap_edges, wall_edges, false, 3),
+				]
+				if rots[0] == rots[1] and rots[0] == rots[2] and rots[0] == rots[3]:
+					tags[d] = "mesh_y_%s" % _short_hash(rots[0])
+				else:
+					var best_r := 0
+					for r in range(1, 4):
+						if rots[r] < rots[best_r]:
+							best_r = r
+					var canon := rots[best_r]
+					var k := (4 - best_r) % 4
+					if rots[0] == rots[2]:
+						tags[d] = "mesh_y2_%s@%d" % [_short_hash(canon), k % 2]
+					else:
+						tags[d] = "mesh_y4_%s@%d" % [_short_hash(canon), k]
 
 		result[mod] = tags
 
@@ -291,6 +374,218 @@ static func _opposite_polarity(pol: String) -> String:
 	if pol == "-":
 		return "+"
 	return ""
+
+
+static func _extract_module_triangles_flat(mod: WfcModule) -> PackedVector3Array:
+	var out := PackedVector3Array()
+	if mod.mesh != null:
+		_append_mesh_triangles_flat(mod.mesh, Transform3D.IDENTITY, out)
+		return out
+	if mod.scene != null:
+		var inst := mod.scene.instantiate()
+		if inst != null:
+			_collect_scene_triangles_flat(inst, Transform3D.IDENTITY, out)
+			inst.free()
+	return out
+
+
+static func _collect_scene_triangles_flat(node: Node, parent_xform: Transform3D, out: PackedVector3Array) -> void:
+	var xform := parent_xform
+	if node is Node3D:
+		var n3 := node as Node3D
+		if not n3.visible:
+			return
+		xform = parent_xform * n3.transform
+	if node is MeshInstance3D:
+		var mi := node as MeshInstance3D
+		if mi.mesh != null:
+			_append_mesh_triangles_flat(mi.mesh, xform, out)
+	for child in node.get_children():
+		_collect_scene_triangles_flat(child, xform, out)
+
+
+static func _append_mesh_triangles_flat(mesh: Mesh, xform: Transform3D, out: PackedVector3Array) -> void:
+	var is_ident := xform == Transform3D.IDENTITY
+	for surf_idx in mesh.get_surface_count():
+		if mesh is ArrayMesh and (mesh as ArrayMesh).surface_get_primitive_type(surf_idx) != Mesh.PRIMITIVE_TRIANGLES:
+			continue
+		var arrays := mesh.surface_get_arrays(surf_idx)
+		if arrays.is_empty():
+			continue
+		var vert_var: Variant = arrays[Mesh.ARRAY_VERTEX]
+		if not (vert_var is PackedVector3Array):
+			continue
+		var verts: PackedVector3Array = vert_var
+		if verts.is_empty():
+			continue
+		var idx_var: Variant = arrays[Mesh.ARRAY_INDEX]
+		var indices: PackedInt32Array = idx_var as PackedInt32Array if idx_var is PackedInt32Array else PackedInt32Array()
+		if indices.is_empty():
+			var count := (verts.size() / 3) * 3
+			if count <= 0:
+				continue
+			var base := out.size()
+			out.resize(base + count)
+			if is_ident:
+				for i in count:
+					out[base + i] = verts[i]
+			else:
+				for i in count:
+					out[base + i] = xform * verts[i]
+		else:
+			var count := (indices.size() / 3) * 3
+			if count <= 0:
+				continue
+			var base := out.size()
+			out.resize(base + count)
+			if is_ident:
+				for i in count:
+					out[base + i] = verts[indices[i]]
+			else:
+				for i in count:
+					out[base + i] = xform * verts[indices[i]]
+
+
+static func _edge_v4(ax: int, ay: int, bx: int, by: int) -> Vector4i:
+	if bx < ax or (bx == ax and by < ay):
+		return Vector4i(bx, by, ax, ay)
+	return Vector4i(ax, ay, bx, by)
+
+
+static func _accumulate_face_tri(
+	d: int,
+	on0: bool, on1: bool, on2: bool,
+	u0: float, v0: float,
+	u1: float, v1: float,
+	u2: float, v2: float,
+	inv_step: float,
+	face_has_cap: Array[bool],
+	face_cap_edges: Array,
+	face_wall_edges: Array
+) -> void:
+	var q0x := roundi(u0 * inv_step) if on0 else 0
+	var q0y := roundi(v0 * inv_step) if on0 else 0
+	var q1x := roundi(u1 * inv_step) if on1 else 0
+	var q1y := roundi(v1 * inv_step) if on1 else 0
+	var q2x := roundi(u2 * inv_step) if on2 else 0
+	var q2y := roundi(v2 * inv_step) if on2 else 0
+
+	if on0 and on1 and on2:
+		if (q0x != q1x or q0y != q1y) and (q1x != q2x or q1y != q2y) and (q2x != q0x or q2y != q0y):
+			face_has_cap[d] = true
+			var cap_dict: Dictionary = face_cap_edges[d]
+			var e0 := _edge_v4(q0x, q0y, q1x, q1y)
+			cap_dict[e0] = int(cap_dict.get(e0, 0)) + 1
+			var e1 := _edge_v4(q1x, q1y, q2x, q2y)
+			cap_dict[e1] = int(cap_dict.get(e1, 0)) + 1
+			var e2 := _edge_v4(q2x, q2y, q0x, q0y)
+			cap_dict[e2] = int(cap_dict.get(e2, 0)) + 1
+	else:
+		var wall_dict: Dictionary = face_wall_edges[d]
+		if on0 and on1 and (q0x != q1x or q0y != q1y):
+			wall_dict[_edge_v4(q0x, q0y, q1x, q1y)] = true
+		if on1 and on2 and (q1x != q2x or q1y != q2y):
+			wall_dict[_edge_v4(q1x, q1y, q2x, q2y)] = true
+		if on2 and on0 and (q2x != q0x or q2y != q0y):
+			wall_dict[_edge_v4(q2x, q2y, q0x, q0y)] = true
+
+
+static func _canonical_boundary_edges_v4(edge_counts: Dictionary) -> Array[Vector4i]:
+	if edge_counts.is_empty():
+		return []
+	var adj := {}
+	for ek_var in edge_counts:
+		if (int(edge_counts[ek_var]) & 1) == 0:
+			continue
+		var ek := ek_var as Vector4i
+		var a := Vector2i(ek.x, ek.y)
+		var b := Vector2i(ek.z, ek.w)
+		var la: Array = adj.get(a, [])
+		if la.is_empty():
+			adj[a] = la
+		la.append(b)
+		var lb: Array = adj.get(b, [])
+		if lb.is_empty():
+			adj[b] = lb
+		lb.append(a)
+
+	# Collapse collinear degree-2 vertices so subdivided flat faces match unsubdivided ones.
+	var changed := true
+	while changed:
+		changed = false
+		for v_var in adj.keys():
+			var v: Vector2i = v_var
+			var nbrs: Array = adj[v]
+			if nbrs.size() != 2:
+				continue
+			var n0: Vector2i = nbrs[0]
+			var n1: Vector2i = nbrs[1]
+			var d0x := v.x - n0.x
+			var d0y := v.y - n0.y
+			var d1x := n1.x - v.x
+			var d1y := n1.y - v.y
+			if d0x * d1y == d0y * d1x and (d0x * d1x + d0y * d1y) > 0:
+				adj.erase(v)
+				var list0: Array = adj[n0]
+				list0.erase(v)
+				list0.append(n1)
+				var list1: Array = adj[n1]
+				list1.erase(v)
+				list1.append(n0)
+				changed = true
+				break
+
+	var out_set := {}
+	for a_var in adj:
+		var a := a_var as Vector2i
+		for b: Vector2i in (adj[a_var] as Array):
+			out_set[_edge_v4(a.x, a.y, b.x, b.y)] = true
+	var out: Array[Vector4i] = []
+	for ek_var in out_set:
+		out.append(ek_var as Vector4i)
+	return out
+
+
+static func _transform_edge_str(e: Vector4i, mirror_u: bool, rot_steps: int) -> String:
+	var ax := -e.x if mirror_u else e.x
+	var ay := e.y
+	var bx := -e.z if mirror_u else e.z
+	var by := e.w
+	match rot_steps:
+		1:
+			var t := ax; ax = ay; ay = -t
+			t = bx; bx = by; by = -t
+		2:
+			ax = -ax; ay = -ay
+			bx = -bx; by = -by
+		3:
+			var t := ax; ax = -ay; ay = t
+			t = bx; bx = -by; by = t
+	if bx < ax or (bx == ax and by < ay):
+		return "%d,%d->%d,%d" % [bx, by, ax, ay]
+	return "%d,%d->%d,%d" % [ax, ay, bx, by]
+
+
+static func _format_face_sig(
+	has_cap: bool,
+	cap_edges: Array[Vector4i],
+	wall_edges: Array,
+	mirror_u: bool,
+	rot_steps: int
+) -> String:
+	var cap_strs: Array[String] = []
+	cap_strs.resize(cap_edges.size())
+	for i in cap_edges.size():
+		cap_strs[i] = _transform_edge_str(cap_edges[i], mirror_u, rot_steps)
+	cap_strs.sort()
+
+	var wall_strs: Array[String] = []
+	wall_strs.resize(wall_edges.size())
+	for i in wall_edges.size():
+		wall_strs[i] = _transform_edge_str(wall_edges[i] as Vector4i, mirror_u, rot_steps)
+	wall_strs.sort()
+
+	return "C:%d|CE:%s|WE:%s" % [1 if has_cap else 0, ";".join(cap_strs), ";".join(wall_strs)]
 
 
 static func _extract_module_triangles(mod: WfcModule) -> Array[PackedVector3Array]:

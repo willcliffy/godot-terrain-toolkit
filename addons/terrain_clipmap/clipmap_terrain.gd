@@ -101,7 +101,14 @@ var _cached_heightmap_tex: Texture2D
 var _cached_heights: PackedFloat32Array = PackedFloat32Array()
 var _cached_width: int = 0
 var _cached_height: int = 0
+var _cached_fw: float = 0.0
+var _cached_fh: float = 0.0
+var _cached_w_mask: int = -1
+var _cached_h_mask: int = -1
 var _collision_data: PackedFloat32Array = PackedFloat32Array()
+var _col_ix0: PackedInt32Array = PackedInt32Array()
+var _col_ix1: PackedInt32Array = PackedInt32Array()
+var _col_tx: PackedFloat32Array = PackedFloat32Array()
 var _last_collision_params: Array = []
 
 var _built_resolution: int = -1
@@ -112,6 +119,8 @@ var _built_height_margin: float = -1.0
 var _has_collision: bool = false
 var _collision_center: Vector2 = Vector2.ZERO
 var _last_snap_xz: Vector2 = Vector2(INF, INF)
+var _last_viewer_world: Vector3 = Vector3(INF, INF, INF)
+var _last_self_pos: Vector3 = Vector3(INF, INF, INF)
 var _mesh_dirty: bool = true
 var _cache_dirty: bool = true
 var _collision_dirty: bool = true
@@ -164,13 +173,27 @@ func regenerate() -> void:
 ## Snaps the clipmap mesh origin to multiples of coarsest_step() around the active viewer
 ## and updates rolling HeightMapShape3D collision when the viewer moves past threshold.
 func update_clipmap(force_collision: bool = false) -> void:
-	_ensure_nodes()
+	if _mesh_instance == null or _collision_body == null or _collision_shape == null:
+		_ensure_nodes()
 	if _mesh_dirty or _mesh == null:
 		_rebuild_mesh()
 	if _cache_dirty:
 		_ensure_heightmap_cache()
 
 	var target_world := _resolve_viewer_world_position()
+	var self_pos := global_position if is_inside_tree() else position
+	if (
+		not force_collision
+		and not _collision_dirty
+		and (not generate_collision or _has_collision)
+		and (generate_collision or not _has_collision)
+		and target_world == _last_viewer_world
+		and self_pos == _last_self_pos
+	):
+		return
+	_last_viewer_world = target_world
+	_last_self_pos = self_pos
+
 	var snap_xz := snap_position(target_world)
 	if snap_xz != _last_snap_xz:
 		_last_snap_xz = snap_xz
@@ -181,7 +204,7 @@ func update_clipmap(force_collision: bool = false) -> void:
 		var cs := maxf(0.1, s.collision_cell_size)
 		var desired_center := Vector2(snappedf(target_world.x, cs), snappedf(target_world.z, cs))
 		var threshold := maxf(cs * 2.0, float(s.collision_radius_cells) * cs * 0.25)
-		if force_collision or _collision_dirty or not _has_collision or desired_center.distance_to(_collision_center) >= threshold:
+		if force_collision or _collision_dirty or not _has_collision or desired_center.distance_squared_to(_collision_center) >= threshold * threshold:
 			_rebuild_collision(desired_center)
 	elif _has_collision:
 		_clear_collision()
@@ -202,36 +225,50 @@ func get_snap_step() -> float:
 ## Samples terrain height in world space using the exact same UV wrap and bilinear texel-center
 ## interpolation math as clipmap.gdshader. Headless-safe.
 func surface_height(x: float, z: float) -> float:
-	var s := _active_settings()
+	var s := settings if settings != null else _active_settings()
 	if _cache_dirty or _cached_heights.is_empty():
 		_ensure_heightmap_cache()
-	return _sample_cached_height(x, z, s)
-
-
-func _sample_cached_height(x: float, z: float, s: ClipmapSettings) -> float:
 	if _cached_heights.is_empty() or _cached_width <= 0 or _cached_height <= 0:
 		return s.height_offset
 
-	var u := fposmod(x * s.world_uv_scale, 1.0)
-	var v := fposmod(z * s.world_uv_scale, 1.0)
-	var fx := u * float(_cached_width) - 0.5
-	var fy := v * float(_cached_height) - 0.5
-	var x0 := int(floor(fx))
-	var y0 := int(floor(fy))
+	var uv_scale := s.world_uv_scale
+	var u := x * uv_scale
+	u -= floorf(u)
+	var v := z * uv_scale
+	v -= floorf(v)
+	var fx := u * _cached_fw - 0.5
+	var fy := v * _cached_fh - 0.5
+	var x0 := floori(fx)
+	var y0 := floori(fy)
 	var tx := fx - float(x0)
 	var ty := fy - float(y0)
 
-	var ix0 := posmod(x0, _cached_width)
-	var ix1 := posmod(x0 + 1, _cached_width)
-	var iy0 := posmod(y0, _cached_height)
-	var iy1 := posmod(y0 + 1, _cached_height)
 	var w := _cached_width
+	var ix0: int
+	var ix1: int
+	var w_mask := _cached_w_mask
+	if w_mask >= 0:
+		ix0 = x0 & w_mask
+		ix1 = (x0 + 1) & w_mask
+	else:
+		ix0 = posmod(x0, w)
+		ix1 = ix0 + 1 if ix0 + 1 < w else 0
 
-	var h00 := _cached_heights[iy0 * w + ix0]
-	var h10 := _cached_heights[iy0 * w + ix1]
-	var h01 := _cached_heights[iy1 * w + ix0]
-	var h11 := _cached_heights[iy1 * w + ix1]
-	var h := lerpf(lerpf(h00, h10, tx), lerpf(h01, h11, tx), ty)
+	var iy0: int
+	var iy1: int
+	var h_mask := _cached_h_mask
+	if h_mask >= 0:
+		iy0 = y0 & h_mask
+		iy1 = (y0 + 1) & h_mask
+	else:
+		var ch := _cached_height
+		iy0 = posmod(y0, ch)
+		iy1 = iy0 + 1 if iy0 + 1 < ch else 0
+
+	var r0 := iy0 * w
+	var r1 := iy1 * w
+	var heights := _cached_heights
+	var h := lerpf(lerpf(heights[r0 + ix0], heights[r0 + ix1], tx), lerpf(heights[r1 + ix0], heights[r1 + ix1], tx), ty)
 	return h * s.height_scale + s.height_offset
 
 
@@ -370,6 +407,8 @@ func _sync_material() -> void:
 	mat.set_shader_parameter("height_offset", s.height_offset)
 	mat.set_shader_parameter("world_uv_scale", s.world_uv_scale)
 	mat.set_shader_parameter("debug_lod_rings", s.debug_lod_rings)
+	if _cached_width > 0 and _cached_height > 0:
+		mat.set_shader_parameter("inv_heightmap_size", Vector2(1.0 / _cached_fw, 1.0 / _cached_fh))
 	if _mesh_instance != null:
 		_mesh_instance.material_override = mat
 
@@ -421,6 +460,10 @@ func _ensure_heightmap_cache() -> void:
 
 	_cached_width = img.get_width()
 	_cached_height = img.get_height()
+	_cached_fw = float(_cached_width)
+	_cached_fh = float(_cached_height)
+	_cached_w_mask = (_cached_width - 1) if (_cached_width > 0 and (_cached_width & (_cached_width - 1)) == 0) else -1
+	_cached_h_mask = (_cached_height - 1) if (_cached_height > 0 and (_cached_height & (_cached_height - 1)) == 0) else -1
 	_cached_heights = img.get_data().to_float32_array()
 	_cached_heightmap_tex = tex
 
@@ -445,33 +488,51 @@ func _rebuild_collision(world_center: Vector2) -> void:
 	else:
 		var cw := _cached_width
 		var ch := _cached_height
-		var fw := float(cw)
-		var fh := float(ch)
+		var fw := _cached_fw
+		var fh := _cached_fh
+		var w_mask := _cached_w_mask
+		var h_mask := _cached_h_mask
 		var uv_scale := s.world_uv_scale
 		var heights := _cached_heights
 		var start_x := world_center.x - half_span * cs
 		var start_z := world_center.y - half_span * cs
 		# Precompute X-axis wrapped indices & interpolation weights once for all rows.
-		var ix0_arr := PackedInt32Array()
-		var ix1_arr := PackedInt32Array()
-		var tx_arr := PackedFloat32Array()
-		ix0_arr.resize(side)
-		ix1_arr.resize(side)
-		tx_arr.resize(side)
+		if _col_ix0.size() != side:
+			_col_ix0.resize(side)
+			_col_ix1.resize(side)
+			_col_tx.resize(side)
+		var ix0_arr := _col_ix0
+		var ix1_arr := _col_ix1
+		var tx_arr := _col_tx
 		for ix in range(side):
-			var u := fposmod((start_x + float(ix) * cs) * uv_scale, 1.0)
+			var u := (start_x + float(ix) * cs) * uv_scale
+			u -= floorf(u)
 			var fx := u * fw - 0.5
 			var x0 := floori(fx)
-			ix0_arr[ix] = posmod(x0, cw)
-			ix1_arr[ix] = posmod(x0 + 1, cw)
+			if w_mask >= 0:
+				ix0_arr[ix] = x0 & w_mask
+				ix1_arr[ix] = (x0 + 1) & w_mask
+			else:
+				var m0 := posmod(x0, cw)
+				ix0_arr[ix] = m0
+				ix1_arr[ix] = m0 + 1 if m0 + 1 < cw else 0
 			tx_arr[ix] = fx - float(x0)
 		for iz in range(side):
-			var v := fposmod((start_z + float(iz) * cs) * uv_scale, 1.0)
+			var v := (start_z + float(iz) * cs) * uv_scale
+			v -= floorf(v)
 			var fy := v * fh - 0.5
 			var y0 := floori(fy)
 			var ty := fy - float(y0)
-			var row0 := posmod(y0, ch) * cw
-			var row1 := posmod(y0 + 1, ch) * cw
+			var iy0: int
+			var iy1: int
+			if h_mask >= 0:
+				iy0 = y0 & h_mask
+				iy1 = (y0 + 1) & h_mask
+			else:
+				iy0 = posmod(y0, ch)
+				iy1 = iy0 + 1 if iy0 + 1 < ch else 0
+			var row0 := iy0 * cw
+			var row1 := iy1 * cw
 			var out_row := iz * side
 			for ix in range(side):
 				var tx := tx_arr[ix]
@@ -527,6 +588,7 @@ func _invalidate_all() -> void:
 	_mesh_dirty = true
 	_cache_dirty = true
 	_collision_dirty = true
+	_last_viewer_world = Vector3(INF, INF, INF)
 
 
 func _on_settings_changed() -> void:

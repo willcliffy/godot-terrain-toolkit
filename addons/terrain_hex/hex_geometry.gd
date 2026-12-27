@@ -575,14 +575,23 @@ func bake_chunk_mesh(center: Vector2i, origin: Vector2, lod: int = 0) -> ArrayMe
 ## allowing collision builders to exclude skirt triangles cleanly.
 func bake_chunk_geometry(center: Vector2i, origin: Vector2, lod: int = 0) -> Dictionary:
 	var buf := _MeshBuf.new()
+	var has_skirt := not lod_distances.is_empty() and skirt_depth > 0.0
+	var bstamp: Dictionary = _border_stamp(chunk_level) if has_skirt else {}
+	var skirt_vcount: int = int(bstamp.get("edge_count", 0)) * 6 if has_skirt else 0
+	var playable_vert_count := 0
+	var skirt_cells: Array[Vector2i] = []
+	var skirt_offs := PackedVector2Array()
+	var skirt_L: Dictionary = {}
+
 	if lod <= 0:
-		# Full-res path: pre-allocate top-fan buffers and emit indexed triangles.
+		# Full-res path: pre-allocate top-fan (+ skirt when smooth) buffers and emit indexed triangles.
 		var offs := corner_offsets(hex_size, 0.0)
 		var cells := chunk_cells(center)
 		var top_vcount := cells.size() * 18
-		buf.verts.resize(top_vcount)
-		buf.normals.resize(top_vcount)
-		buf.colors.resize(top_vcount)
+		var pre_total := top_vcount + (skirt_vcount if smooth else 0)
+		buf.verts.resize(pre_total)
+		buf.normals.resize(pre_total)
+		buf.colors.resize(pre_total)
 		var vi := 0
 		for coord in cells:
 			var cl := axial_to_world(coord.x, coord.y) - origin
@@ -606,6 +615,15 @@ func bake_chunk_geometry(center: Vector2i, origin: Vector2, lod: int = 0) -> Dic
 					var outward := Vector3(mid.x, 0.0, mid.y)
 					_add_face(buf, col, a_top, a_bot, b_top, outward)
 					_add_face(buf, col, b_top, a_bot, b_bot, outward)
+			playable_vert_count = buf.verts.size()
+			if has_skirt:
+				buf.verts.resize(playable_vert_count + skirt_vcount)
+				buf.normals.resize(playable_vert_count + skirt_vcount)
+				buf.colors.resize(playable_vert_count + skirt_vcount)
+		else:
+			playable_vert_count = top_vcount
+		skirt_cells = cells
+		skirt_offs = offs
 	else:
 		# Coarse path: one smooth macro-hex per stride-lattice point.
 		var L := _lattice(lod)
@@ -613,19 +631,22 @@ func bake_chunk_geometry(center: Vector2i, origin: Vector2, lod: int = 0) -> Dic
 		var offs := corner_offsets(geom.size, geom.theta)
 		var mcells := _macro_cells(center, lod)
 		var top_vcount := mcells.size() * 18
-		buf.verts.resize(top_vcount)
-		buf.normals.resize(top_vcount)
-		buf.colors.resize(top_vcount)
+		buf.verts.resize(top_vcount + skirt_vcount)
+		buf.normals.resize(top_vcount + skirt_vcount)
+		buf.colors.resize(top_vcount + skirt_vcount)
 		var vi := 0
 		for p in mcells:
 			var cl := axial_to_world(p.x, p.y) - origin
 			var col := cell_color(p)
 			vi = _emit_top_fan_indexed(buf, vi, cl, offs, _macro_corner_heights(p, L), col)
-	var playable_vert_count := buf.verts.size()
-	# Skirts only matter where LOD rings of different stride abut; skip them in
-	# single-LOD mode so the original frontier look is untouched.
-	if not lod_distances.is_empty():
-		_emit_skirt(buf, center, lod, origin)
+		playable_vert_count = top_vcount
+		skirt_cells = mcells
+		skirt_offs = offs
+		skirt_L = L
+
+	if has_skirt and skirt_vcount > 0:
+		_emit_skirt_indexed(buf, playable_vert_count, skirt_cells, bstamp, skirt_offs, lod, skirt_L, origin)
+
 	var mesh := ArrayMesh.new()
 	if not buf.verts.is_empty():
 		var arrays := []
@@ -638,6 +659,61 @@ func bake_chunk_geometry(center: Vector2i, origin: Vector2, lod: int = 0) -> Dic
 		"mesh": mesh,
 		"playable_vert_count": playable_vert_count,
 	}
+
+
+func _emit_skirt_indexed(
+	buf: _MeshBuf,
+	vi: int,
+	cells: Array[Vector2i],
+	bstamp: Dictionary,
+	offs: PackedVector2Array,
+	lod: int,
+	L: Dictionary,
+	origin: Vector2
+) -> int:
+	var b_indices: PackedInt32Array = bstamp["indices"]
+	var b_masks: PackedByteArray = bstamp["masks"]
+	var sdepth := skirt_depth
+	var verts := buf.verts
+	var normals := buf.normals
+	var colors := buf.colors
+	for bi in b_indices.size():
+		var p := cells[b_indices[bi]]
+		var border_mask := int(b_masks[bi])
+		var hs := _cell_corner_heights(p) if lod <= 0 else _macro_corner_heights(p, L)
+		var cl := axial_to_world(p.x, p.y) - origin
+		var col := cell_color(p)
+		for k in 6:
+			if (border_mask & (1 << k)) == 0:
+				continue
+			var k1 := (k + 1) % 6
+			var h_k := hs[k]
+			var h_n := hs[k1]
+			var ok := offs[k]
+			var ok1 := offs[k1]
+			var a_top := Vector3(cl.x + ok.x, h_k, cl.y + ok.y)
+			var b_top := Vector3(cl.x + ok1.x, h_n, cl.y + ok1.y)
+			var a_bot := Vector3(a_top.x, h_k - sdepth, a_top.z)
+			var b_bot := Vector3(b_top.x, h_n - sdepth, b_top.z)
+			var mid_x := ok.x + ok1.x
+			var mid_z := ok.y + ok1.y
+			var nrm := (a_bot - a_top).cross(b_top - a_top)
+			if nrm.x * mid_x + nrm.z * mid_z < 0.0:
+				var u := (-nrm).normalized()
+				verts[vi] = a_top; verts[vi + 1] = a_bot; verts[vi + 2] = b_top
+				verts[vi + 3] = b_top; verts[vi + 4] = a_bot; verts[vi + 5] = b_bot
+				normals[vi] = u; normals[vi + 1] = u; normals[vi + 2] = u
+				normals[vi + 3] = u; normals[vi + 4] = u; normals[vi + 5] = u
+			else:
+				var u := nrm.normalized()
+				verts[vi] = a_top; verts[vi + 1] = b_top; verts[vi + 2] = a_bot
+				verts[vi + 3] = b_top; verts[vi + 4] = b_bot; verts[vi + 5] = a_bot
+				normals[vi] = u; normals[vi + 1] = u; normals[vi + 2] = u
+				normals[vi + 3] = u; normals[vi + 4] = u; normals[vi + 5] = u
+			colors[vi] = col; colors[vi + 1] = col; colors[vi + 2] = col
+			colors[vi + 3] = col; colors[vi + 4] = col; colors[vi + 5] = col
+			vi += 6
+	return vi
 
 
 func _emit_top_fan_indexed(
@@ -958,8 +1034,21 @@ func surface_height(x: float, z: float) -> float:
 	# Fan sector: triangle k spans corners k..k+1 (corner k at 60k-30 degrees).
 	var dx := x - c.x
 	var dz := z - c.y
-	var sector := int(floor((atan2(dz, dx) * (3.0 / PI)) + 0.5))
-	sector = ((sector % 6) + 6) % 6
+	var t_s := dx * INV_SQRT3
+	var sector: int
+	if dx >= 0.0:
+		if dz < -t_s:
+			sector = 5
+		elif dz < t_s:
+			sector = 0
+		else:
+			sector = 1 if dx > 0.0 else (2 if dz > 0.0 else 0)
+	elif dz < t_s:
+		sector = 4
+	elif dz < -t_s:
+		sector = 3
+	else:
+		sector = 2
 	var k1 := (sector + 1) % 6
 
 	# Equilateral sector: d00 = d11 = R^2, d01 = 0.5 * R^2, denom = 0.75 * R^4.
@@ -967,7 +1056,7 @@ func surface_height(x: float, z: float) -> float:
 	var v1 := offs[k1]
 	var d20 := dx * v0.x + dz * v0.y
 	var d21 := dx * v1.x + dz * v1.y
-	var inv_r2 := 1.0 / (hex_size * hex_size * 0.75)
+	var inv_r2 := _inv_075_r2
 	var w1 := (d20 - 0.5 * d21) * inv_r2
 	var w2 := (d21 - 0.5 * d20) * inv_r2
 	return (1.0 - w1 - w2) * center_h + w1 * hs[sector] + w2 * hs[k1]
@@ -983,8 +1072,23 @@ func surface_normal(x: float, z: float) -> Vector3:
 	var offs := _plain_offsets if not _plain_offsets.is_empty() else corner_offsets(hex_size, 0.0)
 	var hs := _cell_corner_heights(coord)
 	var center_h := (hs[0] + hs[1] + hs[2] + hs[3] + hs[4] + hs[5]) * (1.0 / 6.0)
-	var sector := int(floor((atan2(z - c.y, x - c.x) * (3.0 / PI)) + 0.5))
-	sector = ((sector % 6) + 6) % 6
+	var dx := x - c.x
+	var dz := z - c.y
+	var t_s := dx * INV_SQRT3
+	var sector: int
+	if dx >= 0.0:
+		if dz < -t_s:
+			sector = 5
+		elif dz < t_s:
+			sector = 0
+		else:
+			sector = 1 if dx > 0.0 else (2 if dz > 0.0 else 0)
+	elif dz < t_s:
+		sector = 4
+	elif dz < -t_s:
+		sector = 3
+	else:
+		sector = 2
 	var k1 := (sector + 1) % 6
 	var o1 := offs[k1]
 	var o2 := offs[sector]
@@ -1008,14 +1112,27 @@ func _surface_normal_and_height(x: float, z: float) -> Vector4:
 	var center_h := (hs[0] + hs[1] + hs[2] + hs[3] + hs[4] + hs[5]) * (1.0 / 6.0)
 	var dx := x - c.x
 	var dz := z - c.y
-	var sector := int(floor((atan2(dz, dx) * (3.0 / PI)) + 0.5))
-	sector = ((sector % 6) + 6) % 6
+	var t_s := dx * INV_SQRT3
+	var sector: int
+	if dx >= 0.0:
+		if dz < -t_s:
+			sector = 5
+		elif dz < t_s:
+			sector = 0
+		else:
+			sector = 1 if dx > 0.0 else (2 if dz > 0.0 else 0)
+	elif dz < t_s:
+		sector = 4
+	elif dz < -t_s:
+		sector = 3
+	else:
+		sector = 2
 	var k1 := (sector + 1) % 6
 	var o2 := offs[sector]
 	var o1 := offs[k1]
 	var d20 := dx * o2.x + dz * o2.y
 	var d21 := dx * o1.x + dz * o1.y
-	var inv_r2 := 1.0 / (hex_size * hex_size * 0.75)
+	var inv_r2 := _inv_075_r2
 	var w1 := (d20 - 0.5 * d21) * inv_r2
 	var w2 := (d21 - 0.5 * d20) * inv_r2
 	var h := (1.0 - w1 - w2) * center_h + w1 * hs[sector] + w2 * hs[k1]

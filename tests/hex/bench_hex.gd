@@ -396,7 +396,6 @@ func bench_worker_single_chunk_micro() -> void:
 		var res0: Dictionary = BakeWorker.bake_chunk(snap, c, 0)
 		lod0_samples.append(float(Time.get_ticks_usec() - t0) / 1000.0)
 		verts_lod0 = (res0["verts"] as PackedVector3Array).size()
-		foliage_lod0 = 0
 		for arr: Array in (res0["foliage_transforms"] as Dictionary).values():
 			foliage_lod0 += arr.size()
 
@@ -404,7 +403,6 @@ func bench_worker_single_chunk_micro() -> void:
 		t0 = Time.get_ticks_usec()
 		var res1: Dictionary = BakeWorker.bake_chunk(snap, c1, 1)
 		lod1_samples.append(float(Time.get_ticks_usec() - t0) / 1000.0)
-		foliage_lod1 = 0
 		for arr: Array in (res1["foliage_transforms"] as Dictionary).values():
 			foliage_lod1 += arr.size()
 
@@ -415,6 +413,177 @@ func bench_worker_single_chunk_micro() -> void:
 	record_samples("hex_worker_bake_lod1_impostors", lod1_samples, {
 		"foliage_instances": foliage_lod1,
 	})
+
+	terrain.queue_free()
+	await wait_frames(2)
+
+
+func bench_stepped_and_active_impostors_micro() -> void:
+	var BakeWorker := preload("res://addons/terrain_hex/hex_bake_worker.gd")
+	var terrain := _make_rich_terrain(false, 3)
+	terrain.smooth = false
+	scene_root.add_child(terrain)
+	terrain.ensure_noise()
+	await wait_frames(1)
+
+	# 1. Stepped mode (smooth = false) LOD 0 worker bake (exercises wall-quad & skirt emission)
+	var snap_step: Dictionary = terrain._current_snapshot()
+	BakeWorker.bake_chunk(snap_step, Vector2i.ZERO, 0)
+	var step_samples: Array[float] = []
+	var step_verts := 0
+	for i in 6:
+		var c := terrain.chunk_of(Vector2i(i * 12 - 24, i * 6 - 12))
+		var t0 := Time.get_ticks_usec()
+		var res: Dictionary = BakeWorker.bake_chunk(snap_step, c, 0)
+		step_samples.append(float(Time.get_ticks_usec() - t0) / 1000.0)
+		step_verts = (res["verts"] as PackedVector3Array).size()
+
+	record_samples("hex_worker_lod0_stepped_343c", step_samples, {
+		"verts": step_verts,
+	})
+
+	# 2. Smooth LOD 1 worker bake centered in dense active-foliage interior (within frontier)
+	terrain.smooth = true
+	await wait_frames(1)
+	var snap_smooth: Dictionary = terrain._current_snapshot()
+	var near_chunks: Array[Vector2i] = [
+		terrain.chunk_of_level(Vector2i(0, 0), 4),
+		terrain.chunk_of_level(Vector2i(25, 0), 4),
+		terrain.chunk_of_level(Vector2i(-25, 10), 4),
+		terrain.chunk_of_level(Vector2i(0, 25), 4),
+		terrain.chunk_of_level(Vector2i(15, -20), 4),
+		terrain.chunk_of_level(Vector2i(-15, -15), 4),
+	]
+	BakeWorker.bake_chunk(snap_smooth, near_chunks[0], 1)
+	var imp_samples: Array[float] = []
+	var total_impostors := 0
+	for c1 in near_chunks:
+		var t0 := Time.get_ticks_usec()
+		var res1: Dictionary = BakeWorker.bake_chunk(snap_smooth, c1, 1)
+		imp_samples.append(float(Time.get_ticks_usec() - t0) / 1000.0)
+		for arr: Array in (res1["foliage_transforms"] as Dictionary).values():
+			total_impostors += arr.size()
+
+	record_samples("hex_worker_lod1_dense_impostors", imp_samples, {
+		"foliage_instances": total_impostors,
+	})
+
+	terrain.queue_free()
+	await wait_frames(2)
+
+
+func bench_lru_revive_and_long_road_edit() -> void:
+	# 1. LRU parked-chunk revive vs cold streaming (fly out 360m, then return along same path)
+	var viewer := Node3D.new()
+	viewer.position = Vector3.ZERO
+	scene_root.add_child(viewer)
+
+	var setup := _make_terrain(false, 2)
+	var terrain: HexTerrain = setup["terrain"]
+	terrain.viewer = viewer
+	terrain.cache_budget_mb = 64
+	terrain.lod_distances = PackedFloat32Array([100.0, 240.0])
+	terrain.max_chunk_builds_per_frame = 4
+	scene_root.add_child(terrain)
+
+	assert(await wait_until(func(): return terrain.is_stream_settled(), 20.0), "lru initial settle")
+
+	# Fly out so origin chunks get parked in LRU cache
+	for step in 25:
+		viewer.position = Vector3(float(step + 1) * 16.0, 0.0, 0.0)
+		await tree.process_frame
+	assert(await wait_until(func(): return terrain.is_stream_settled(), 20.0), "lru outward settle")
+	var parked_before := terrain.parked_chunk_count()
+
+	# Fly back across parked chunks and measure frame times
+	var return_samples: Array[float] = []
+	var t_ret0 := Time.get_ticks_usec()
+	var last_usec := t_ret0
+	for step in 25:
+		viewer.position = Vector3(float(24 - step) * 16.0, 0.0, 0.0)
+		await tree.process_frame
+		var now_usec := Time.get_ticks_usec()
+		return_samples.append(float(now_usec - last_usec) / 1000.0)
+		last_usec = now_usec
+	assert(await wait_until(func(): return terrain.is_stream_settled(), 20.0), "lru return settle")
+
+	record_samples("hex_lru_return_flyover", return_samples, {
+		"wall_ms": snappedf(float(Time.get_ticks_usec() - t_ret0) / 1000.0, 0.01),
+		"parked_before": parked_before,
+		"chunks": terrain.active_chunk_count(),
+	})
+
+	terrain.queue_free()
+	viewer.queue_free()
+	await wait_frames(2)
+
+	# 2. Scoped edit cost of a 400m diagonal road on a multi-LOD world
+	var rt := HexTerrain.new()
+	rt.preview_in_editor = false
+	rt.async_streaming = false
+	rt.chunk_level = 2
+	rt.lod_distances = PackedFloat32Array([140.0, 320.0])
+	rt.max_chunk_builds_per_frame = 100000
+	var long_road := HexRoadPath3D.new()
+	long_road.road_width = 7.0
+	long_road.falloff = 10.0
+	var curve := Curve3D.new()
+	curve.add_point(Vector3(-200.0, 0.0, -200.0))
+	curve.add_point(Vector3(0.0, 0.0, 0.0))
+	curve.add_point(Vector3(200.0, 0.0, 200.0))
+	long_road.curve = curve
+	rt.add_child(long_road)
+	scene_root.add_child(rt)
+	rt.ensure_noise()
+	rt.reconcile_now()
+	await wait_frames(2)
+
+	var edit_samples: Array[float] = []
+	for i in 3:
+		long_road.curve.set_point_position(1, Vector3(0.0, 0.0, float((i + 1) * 10)))
+		var t0 := Time.get_ticks_usec()
+		await wait_frames(1)
+		edit_samples.append(float(Time.get_ticks_usec() - t0) / 1000.0)
+
+	record_samples("hex_long_road_400m_edit", edit_samples, {
+		"chunks": rt.active_chunk_count(),
+	})
+
+	rt.queue_free()
+	await wait_frames(2)
+
+
+func bench_surface_queries_isolated() -> void:
+	var terrain := _make_rich_terrain(true, 2)
+	scene_root.add_child(terrain)
+	terrain.ensure_noise()
+	terrain.reconcile_now()
+	await wait_frames(1)
+
+	var xs := PackedFloat32Array()
+	var zs := PackedFloat32Array()
+	xs.resize(20000)
+	zs.resize(20000)
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 4242
+	for i in 20000:
+		xs[i] = rng.randf_range(-100.0, 100.0)
+		zs[i] = rng.randf_range(-100.0, 100.0)
+
+	var acc := [0.0]
+	measure_callable("hex_surface_height_20k_rich", func() -> void:
+		var s := 0.0
+		for i in 20000:
+			s += terrain.surface_height(xs[i], zs[i])
+		acc[0] = s
+	, 1, 3)
+
+	measure_callable("hex_surface_normal_20k_rich", func() -> void:
+		var s := 0.0
+		for i in 20000:
+			s += terrain.surface_normal(xs[i], zs[i]).y
+		acc[0] = s
+	, 1, 3)
 
 	terrain.queue_free()
 	await wait_frames(2)

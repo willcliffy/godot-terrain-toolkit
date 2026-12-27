@@ -486,10 +486,17 @@ func _build_finite() -> void:
 	_finite_mesh_node = mi
 
 	if generate_collision:
-		_attach_finite_collision(bounds, mesh, data["collision_faces"])
+		_attach_finite_collision(bounds, mesh, data["collision_faces"], data["verts"], w, h)
 
 
-func _attach_finite_collision(bounds: Rect2, mesh: ArrayMesh, prebuilt_faces: PackedVector3Array = PackedVector3Array()) -> void:
+func _attach_finite_collision(
+	bounds: Rect2,
+	mesh: ArrayMesh,
+	prebuilt_faces: PackedVector3Array = PackedVector3Array(),
+	mesh_verts: PackedVector3Array = PackedVector3Array(),
+	mesh_w: int = 0,
+	mesh_h: int = 0
+) -> void:
 	var size := bounds.size
 	var center := bounds.get_center()
 	var body := StaticBody3D.new()
@@ -503,7 +510,19 @@ func _attach_finite_collision(bounds: Rect2, mesh: ArrayMesh, prebuilt_faces: Pa
 	if finite_collision_type == FiniteCollisionType.HEIGHTMAP_SHAPE:
 		var w_s := maxi(2, roundi(size.x) + 1)
 		var h_s := maxi(2, roundi(size.y) + 1)
-		col.shape = _build_heightmap_shape(_source_snapshot, bounds, w_s, h_s)
+		if mesh_w == w_s and mesh_h == h_s and mesh_verts.size() >= w_s * h_s:
+			var shape := HeightMapShape3D.new()
+			shape.map_width = w_s
+			shape.map_depth = h_s
+			var map_data := PackedFloat32Array()
+			var total := w_s * h_s
+			map_data.resize(total)
+			for i in total:
+				map_data[i] = mesh_verts[i].y
+			shape.map_data = map_data
+			col.shape = shape
+		else:
+			col.shape = _build_heightmap_shape(_source_snapshot, bounds, w_s, h_s)
 		var sx := size.x / float(w_s - 1)
 		var sz := size.y / float(h_s - 1)
 		if not is_equal_approx(sx, 1.0) or not is_equal_approx(sz, 1.0):
@@ -586,10 +605,10 @@ func _chunk_center_xz(key: Vector2i) -> Vector2:
 	return Vector2((float(key.x) + 0.5) * _snap_chunk_size, (float(key.y) + 0.5) * _snap_chunk_size)
 
 
-static func _min_distance(point: Vector2, targets: Array[Vector2]) -> float:
+static func _min_distance_sq(point: Vector2, targets: Array[Vector2]) -> float:
 	var best := INF
 	for t in targets:
-		var d := point.distance_to(t)
+		var d := point.distance_squared_to(t)
 		if d < best:
 			best = d
 	return best
@@ -620,11 +639,14 @@ func _reconcile_streamed(viewer_xzs: Array[Vector2]) -> void:
 
 	var eff_load := maxf(load_radius, 1.0)
 	var eff_unload := maxf(unload_radius, eff_load)
+	var eff_load_sq := eff_load * eff_load
+	var eff_unload_sq := eff_unload * eff_unload
+	var col_r_sq := collision_radius * collision_radius if collision_radius >= 0.0 else INF
 
 	# 1. Unload distant chunks past unload_radius (hysteresis band is (load_radius, unload_radius]).
 	var to_unload: Array[Vector2i] = []
 	for key: Vector2i in _chunks:
-		if _min_distance(_chunk_center_xz(key), viewer_xzs) > eff_unload:
+		if _min_distance_sq(_chunk_center_xz(key), viewer_xzs) > eff_unload_sq:
 			to_unload.append(key)
 	for key in to_unload:
 		_unload_chunk(key)
@@ -634,7 +656,7 @@ func _reconcile_streamed(viewer_xzs: Array[Vector2]) -> void:
 		var kept: Array[Dictionary] = []
 		for job in _job_queue:
 			var key: Vector2i = job["key"]
-			if _min_distance(_chunk_center_xz(key), viewer_xzs) <= eff_unload:
+			if _min_distance_sq(_chunk_center_xz(key), viewer_xzs) <= eff_unload_sq:
 				kept.append(job)
 			else:
 				_queued_keys.erase(key)
@@ -654,12 +676,12 @@ func _reconcile_streamed(viewer_xzs: Array[Vector2]) -> void:
 				if seen.has(key):
 					continue
 				seen[key] = true
-				var dist := _min_distance(_chunk_center_xz(key), viewer_xzs)
-				if dist > eff_load:
+				var dist_sq := _min_distance_sq(_chunk_center_xz(key), viewer_xzs)
+				if dist_sq > eff_load_sq:
 					continue
 
-				var target_subdivs := _subdivisions_for_distance(dist)
-				var want_col := generate_collision and (collision_radius < 0.0 or dist <= collision_radius)
+				var target_subdivs := _subdivisions_for_distance(sqrt(dist_sq))
+				var want_col := generate_collision and (collision_radius < 0.0 or dist_sq <= col_r_sq)
 
 				var existing: _ChunkEntry = _chunks.get(key)
 				if existing != null and existing.subdivisions == target_subdivs:
@@ -676,33 +698,30 @@ func _reconcile_streamed(viewer_xzs: Array[Vector2]) -> void:
 					if flight["subdivisions"] == target_subdivs and flight["want_collision"] == want_col:
 						continue
 
-				if _queued_keys.has(key):
-					var queued: Dictionary = _queued_keys[key]
-					if queued["subdivisions"] == target_subdivs and queued["want_collision"] == want_col:
+				var queued_job = _queued_keys.get(key)
+				if queued_job != null:
+					if queued_job["subdivisions"] == target_subdivs and queued_job["want_collision"] == want_col:
 						continue
-					# Update queued parameters in-place
-					for job in _job_queue:
-						if job["key"] == key:
-							job["subdivisions"] = target_subdivs
-							job["want_collision"] = want_col
-							job["dist"] = dist
-							break
-					_queued_keys[key] = {"subdivisions": target_subdivs, "want_collision": want_col}
+					queued_job["subdivisions"] = target_subdivs
+					queued_job["want_collision"] = want_col
+					queued_job["dist_sq"] = dist_sq
 					queue_dirty = true
 					continue
 
-				_job_queue.append({
+				var new_job := {
 					"key": key,
 					"subdivisions": target_subdivs,
 					"want_collision": want_col,
-					"dist": dist,
-				})
-				_queued_keys[key] = {"subdivisions": target_subdivs, "want_collision": want_col}
+					"dist_sq": dist_sq,
+				}
+				_job_queue.append(new_job)
+				_queued_keys[key] = new_job
 				queue_dirty = true
 
 	if queue_dirty and _job_queue.size() > 1:
+		# Sort descending so nearest jobs are popped from the back in O(1).
 		_job_queue.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
-			return float(a["dist"]) < float(b["dist"])
+			return float(a["dist_sq"]) > float(b["dist_sq"])
 		)
 
 
@@ -711,7 +730,7 @@ func _dispatch_queued_jobs() -> void:
 		return
 	var limit := max_concurrent_jobs if max_concurrent_jobs > 0 else maxi(1, OS.get_processor_count() - 1)
 	while _tasks.size() < limit and not _job_queue.is_empty():
-		var job: Dictionary = _job_queue.pop_front()
+		var job: Dictionary = _job_queue.pop_back()
 		var key: Vector2i = job["key"]
 		_queued_keys.erase(key)
 		var subdivs: int = job["subdivisions"]
@@ -773,10 +792,11 @@ func _reap_completed_tasks() -> void:
 func _upload_completed_results(viewer_xzs: Array[Vector2]) -> void:
 	var uploaded := 0
 	var eff_unload := maxf(unload_radius, maxf(load_radius, 1.0))
+	var eff_unload_sq := eff_unload * eff_unload
 
 	while uploaded < uploads_per_frame:
 		_results_mutex.lock()
-		var item: Dictionary = _results.pop_front() if not _results.is_empty() else {}
+		var item: Dictionary = _results.pop_back() if not _results.is_empty() else {}
 		_results_mutex.unlock()
 		if item.is_empty():
 			break
@@ -791,7 +811,7 @@ func _upload_completed_results(viewer_xzs: Array[Vector2]) -> void:
 			continue
 		if item_seq != int(_key_seq.get(key, item_seq)):
 			continue
-		if _min_distance(_chunk_center_xz(key), viewer_xzs) > eff_unload:
+		if _min_distance_sq(_chunk_center_xz(key), viewer_xzs) > eff_unload_sq:
 			continue
 
 		_apply_chunk_payload(item)
@@ -953,43 +973,74 @@ static func _build_grid_arrays(
 
 	var inv_2dx := 0.5 / maxf(step_x, 0.0001)
 	var inv_2dz := 0.5 / maxf(step_z, 0.0001)
+	var du := uv_mult.x / float(cells_x)
+	var dv := uv_mult.y / float(cells_z)
+	var base_lx := base_local.x
+	var base_lz := base_local.y
 	for zi in h:
-		var v := float(zi) / float(cells_z)
-		var lz := base_local.y + v * area_size.y
+		var lz := base_lz + float(zi) * step_z
+		var v_uv := float(zi) * dv
 		var row := zi * w
-		var hrow := (zi + 1) * gw
+		var hrow := (zi + 1) * gw + 1
+		var lx := base_lx
+		var u_uv := 0.0
 		for xi in w:
-			var u := float(xi) / float(cells_x)
-			var lx := base_local.x + u * area_size.x
 			var vi := row + xi
-			var hi := hrow + (xi + 1)
-
+			var hi := hrow + xi
 			verts[vi] = Vector3(lx, heights[hi], lz)
 			var dx := (heights[hi + 1] - heights[hi - 1]) * inv_2dx
 			var dz := (heights[hi + gw] - heights[hi - gw]) * inv_2dz
-			normals[vi] = Vector3(-dx, 1.0, -dz).normalized()
-			uvs[vi] = Vector2(u * uv_mult.x, v * uv_mult.y)
-
-	var idx := 0
-	for zi in cells_z:
-		for xi in cells_x:
-			var tl := zi * w + xi
-			var tr := tl + 1
-			var bl := tl + w
-			var br := bl + 1
-			indices[idx] = tl
-			indices[idx + 1] = tr
-			indices[idx + 2] = bl
-			indices[idx + 3] = tr
-			indices[idx + 4] = br
-			indices[idx + 5] = bl
-			idx += 6
+			var inv_len := 1.0 / sqrt(dx * dx + 1.0 + dz * dz)
+			normals[vi] = Vector3(-dx * inv_len, inv_len, -dz * inv_len)
+			uvs[vi] = Vector2(u_uv, v_uv)
+			lx += step_x
+			u_uv += du
 
 	var collision_faces := PackedVector3Array()
+	var idx := 0
 	if build_collision:
 		collision_faces.resize(top_index_count)
-		for i in top_index_count:
-			collision_faces[i] = verts[indices[i]]
+		for zi in cells_z:
+			var row0 := zi * w
+			var row1 := row0 + w
+			for xi in cells_x:
+				var tl := row0 + xi
+				var tr := tl + 1
+				var bl := row1 + xi
+				var br := bl + 1
+				indices[idx] = tl
+				indices[idx + 1] = tr
+				indices[idx + 2] = bl
+				indices[idx + 3] = tr
+				indices[idx + 4] = br
+				indices[idx + 5] = bl
+				var vtl := verts[tl]
+				var vtr := verts[tr]
+				var vbl := verts[bl]
+				var vbr := verts[br]
+				collision_faces[idx] = vtl
+				collision_faces[idx + 1] = vtr
+				collision_faces[idx + 2] = vbl
+				collision_faces[idx + 3] = vtr
+				collision_faces[idx + 4] = vbr
+				collision_faces[idx + 5] = vbl
+				idx += 6
+	else:
+		for zi in cells_z:
+			var row0 := zi * w
+			var row1 := row0 + w
+			for xi in cells_x:
+				var tl := row0 + xi
+				var tr := tl + 1
+				var bl := row1 + xi
+				var br := bl + 1
+				indices[idx] = tl
+				indices[idx + 1] = tr
+				indices[idx + 2] = bl
+				indices[idx + 3] = tr
+				indices[idx + 4] = br
+				indices[idx + 5] = bl
+				idx += 6
 
 	if has_skirt:
 		var sv := top_vert_count

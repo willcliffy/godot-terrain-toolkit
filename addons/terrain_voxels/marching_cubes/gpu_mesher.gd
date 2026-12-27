@@ -254,10 +254,10 @@ func _mesh_batch(bank_idx: int, jobs: Array, iso_level: float, voxel_size: float
 
 	var list := _rd.compute_list_begin()
 	_rd.compute_list_bind_compute_pipeline(list, _pipeline)
+	_rd.compute_list_set_push_constant(list, _push_bytes, _push_bytes.size())
 	for i in jobs.size():
 		var slot: Slot = bank_slots[i]
 		_rd.compute_list_bind_uniform_set(list, slot.uniform_set, 0)
-		_rd.compute_list_set_push_constant(list, _push_bytes, _push_bytes.size())
 		_rd.compute_list_dispatch(list, groups, groups, groups)
 	_rd.compute_list_end()
 	_rd.submit()
