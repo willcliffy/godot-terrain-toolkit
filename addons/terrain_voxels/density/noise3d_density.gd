@@ -63,25 +63,47 @@ func fill(origin: Vector3, spacing: float, dims: Vector3i, iso_level: float) -> 
 		if (ground_height - top) / ground_falloff > iso_level:
 			return PackedFloat32Array()
 
+	var dx := dims.x
+	var dy := dims.y
+	var dz := dims.z
+	var ox := origin.x
+	var oy := origin.y
+	var oz := origin.z
+	var n_src := noise
+	var amp_v := amplitude
+	var g_height := ground_height
+	var inv_falloff := (1.0 / ground_falloff) if ground_falloff > 0.0 else 0.0
 	var out := PackedFloat32Array()
-	out.resize(dims.x * dims.y * dims.z)
+	out.resize(dx * dy * dz)
 	var has_solid := false
 	var has_air := false
 	var i := 0
-	for z in dims.z:
-		var wz := origin.z + z * spacing
-		for y in dims.y:
-			var wy := origin.y + y * spacing
-			var ground := (ground_height - wy) / ground_falloff if ground_falloff > 0.0 else 0.0
-			for x in dims.x:
-				var n := noise.get_noise_3d(origin.x + x * spacing, wy, wz) if has_noise else 0.0
-				var d := amplitude * n + ground
-				out[i] = d
-				if d < iso_level:
+	if has_noise:
+		for z in dz:
+			var wz := oz + float(z) * spacing
+			for y in dy:
+				var wy := oy + float(y) * spacing
+				var ground := (g_height - wy) * inv_falloff
+				for x in dx:
+					var d := amp_v * n_src.get_noise_3d(ox + float(x) * spacing, wy, wz) + ground
+					out[i] = d
+					if d < iso_level:
+						has_air = true
+					else:
+						has_solid = true
+					i += 1
+	else:
+		for z in dz:
+			for y in dy:
+				var wy := oy + float(y) * spacing
+				var ground := (g_height - wy) * inv_falloff
+				if ground < iso_level:
 					has_air = true
 				else:
 					has_solid = true
-				i += 1
+				for x in dx:
+					out[i] = ground
+					i += 1
 	if not (has_air and has_solid):
 		return PackedFloat32Array()
 	return out

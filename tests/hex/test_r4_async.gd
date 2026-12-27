@@ -75,11 +75,19 @@ func test_async_matches_sync_deterministically() -> void:
 		if k.z == 0:
 			assert_eq(ch_a.levels_cache, ch_s.levels_cache, "levels_cache parity at %s" % k)
 			var ba: StaticBody3D = ch_a.get_node_or_null("Body")
+			var bs: StaticBody3D = ch_s.get_node_or_null("Body")
 			assert_ne(ba, null, "LOD 0 async chunk built StaticBody3D collision")
-			if ba != null:
-				var cs: CollisionShape3D = ba.get_node_or_null("Collision")
-				assert_true(cs != null and cs.shape != null and cs.shape.get_faces().size() == va.size(),
-					"collision faces match vertex count at %s" % k)
+			assert_ne(bs, null, "LOD 0 sync chunk built StaticBody3D collision")
+			if ba != null and bs != null:
+				var csa: CollisionShape3D = ba.get_node_or_null("Collision")
+				var css: CollisionShape3D = bs.get_node_or_null("Collision")
+				assert_true(
+					csa != null and csa.shape != null and css != null and css.shape != null
+					and csa.shape.get_faces().size() == ch_a.playable_vert_count
+					and csa.shape.get_faces().size() == css.shape.get_faces().size()
+					and csa.shape.get_faces().size() < va.size(),
+					"collision faces match playable vertex count (excluding skirts) at %s" % k
+				)
 
 
 func test_async_teleport_cancellation_and_safe_teardown() -> void:

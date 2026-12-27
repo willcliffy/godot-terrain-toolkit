@@ -24,6 +24,7 @@ extends Node3D
 			return
 		hex_size = value
 		_corner_offsets_cache.clear()
+		_plain_offsets = PackedVector2Array()
 		if is_inside_tree():
 			_rebuild()
 
@@ -73,6 +74,8 @@ var _stamps := {}
 
 ## corner_offsets results, keyed by Vector2(size, theta).
 var _corner_offsets_cache := {}
+## Fast direct cache for plain unrotated hex corner offsets (theta = 0).
+var _plain_offsets := PackedVector2Array()
 
 
 ## Streaming hook implemented by hex_terrain.gd (the node layer); a no-op here so
@@ -299,15 +302,24 @@ func _axial_round(qf: float, rf: float) -> Vector2i:
 ## corner_offsets(hex_size, 0.0); macro-hexes pass their stride geometry
 ## (hex_geometry._macro_geom).
 func corner_offsets(size: float, theta: float) -> PackedVector2Array:
+	if theta == 0.0 and size == hex_size:
+		if _plain_offsets.is_empty():
+			_plain_offsets = _build_corner_offsets(hex_size, 0.0)
+		return _plain_offsets
 	var key := Vector2(size, theta)
 	if _corner_offsets_cache.has(key):
 		return _corner_offsets_cache[key]
+	var out := _build_corner_offsets(size, theta)
+	_corner_offsets_cache[key] = out
+	return out
+
+
+static func _build_corner_offsets(size: float, theta: float) -> PackedVector2Array:
 	var out := PackedVector2Array()
 	out.resize(6)
 	for k in 6:
 		var ang := theta + deg_to_rad(60.0 * k - 30.0)
 		out[k] = Vector2(size * cos(ang), size * sin(ang))
-	_corner_offsets_cache[key] = out
 	return out
 
 

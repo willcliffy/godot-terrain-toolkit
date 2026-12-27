@@ -438,12 +438,48 @@ func _rebuild_collision(world_center: Vector2) -> void:
 	if _collision_data.size() != count:
 		_collision_data.resize(count)
 	var half_span := float(side - 1) * 0.5
-	for iz in range(side):
-		var wz := world_center.y + (float(iz) - half_span) * cs
-		var row_base := iz * side
+	var h_scale := s.height_scale
+	var h_off := s.height_offset
+	if _cached_heights.is_empty() or _cached_width <= 0 or _cached_height <= 0:
+		_collision_data.fill(h_off)
+	else:
+		var cw := _cached_width
+		var ch := _cached_height
+		var fw := float(cw)
+		var fh := float(ch)
+		var uv_scale := s.world_uv_scale
+		var heights := _cached_heights
+		var start_x := world_center.x - half_span * cs
+		var start_z := world_center.y - half_span * cs
+		# Precompute X-axis wrapped indices & interpolation weights once for all rows.
+		var ix0_arr := PackedInt32Array()
+		var ix1_arr := PackedInt32Array()
+		var tx_arr := PackedFloat32Array()
+		ix0_arr.resize(side)
+		ix1_arr.resize(side)
+		tx_arr.resize(side)
 		for ix in range(side):
-			var wx := world_center.x + (float(ix) - half_span) * cs
-			_collision_data[row_base + ix] = _sample_cached_height(wx, wz, s)
+			var u := fposmod((start_x + float(ix) * cs) * uv_scale, 1.0)
+			var fx := u * fw - 0.5
+			var x0 := floori(fx)
+			ix0_arr[ix] = posmod(x0, cw)
+			ix1_arr[ix] = posmod(x0 + 1, cw)
+			tx_arr[ix] = fx - float(x0)
+		for iz in range(side):
+			var v := fposmod((start_z + float(iz) * cs) * uv_scale, 1.0)
+			var fy := v * fh - 0.5
+			var y0 := floori(fy)
+			var ty := fy - float(y0)
+			var row0 := posmod(y0, ch) * cw
+			var row1 := posmod(y0 + 1, ch) * cw
+			var out_row := iz * side
+			for ix in range(side):
+				var tx := tx_arr[ix]
+				var ix0 := ix0_arr[ix]
+				var ix1 := ix1_arr[ix]
+				var h0 := lerpf(heights[row0 + ix0], heights[row0 + ix1], tx)
+				var h1 := lerpf(heights[row1 + ix0], heights[row1 + ix1], tx)
+				_collision_data[out_row + ix] = lerpf(h0, h1, ty) * h_scale + h_off
 
 	var shape := _collision_shape.shape as HeightMapShape3D
 	if shape == null:

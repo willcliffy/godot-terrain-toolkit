@@ -12,6 +12,7 @@ signal regenerated
 signal chunk_completed(chunk_index: int)
 signal cells_changed(changes: Array)
 signal generation_completed(success: bool)
+signal collision_completed
 
 ## Compiled WfcTileset (modules/prototypes + 6-face adjacency) used for WFC generation.
 @export var tileset: WfcTileset = null:
@@ -58,6 +59,8 @@ signal generation_completed(success: bool)
 @export var use_worker_thread: bool = false
 ## Builds per-chunk ConcavePolygonShape3D StaticBody3D colliders after solving.
 @export var generate_collision: bool = true
+## Maximum collision chunks cooked per frame after solving (0 = cook all synchronously in one pass).
+@export_range(0, 64, 1) var collision_chunks_per_frame: int = 0
 ## Physics layers assigned to generated WFC chunk collision bodies.
 @export_flags_3d_physics var collision_layer: int = 1:
 	set(value):
@@ -88,9 +91,10 @@ signal generation_completed(success: bool)
 
 var _map = null
 var _visual_root: Node3D = null
+var _pinned_cells: Dictionary = {} # Vector3i -> Variant (int / String / StringName / Array)
 var _live_cell_nodes: Dictionary = {}
-var _live_mesh_batches: Dictionary = {} # Mesh -> {mmi, mm, count, slots}
-var _live_cell_entries: Dictionary = {} # Vector3i -> {mesh, slot}
+var _live_mesh_batches: Dictionary = {} # [Mesh, bool] -> {mmi, mm, count, slots}
+var _live_cell_entries: Dictionary = {} # Vector3i -> {key, slot}
 var _live_preview_mm: MultiMeshInstance3D = null
 var _preview_positions: Array[Vector3i] = []
 var _preview_slot_map: Dictionary = {} # Vector3i -> int
@@ -98,9 +102,21 @@ var _preview_count: int = 0
 var _live_active: bool = false
 var _last_chunk_reported: int = 0
 var _worker_task_id: int = -1
-var _worker_success: bool = false
+var _worker_run_state: _WorkerRunState = null
 var _gen_start_msec: int = 0
 var _last_elapsed_ms: float = 0.0
+
+## Incremental frame-budgeted collision cooking state.
+var _collision_pending_chunks: Array[int] = []
+var _collision_cursor: int = 0
+var _collision_visited: Dictionary = {}
+var _collision_faces_cache: Dictionary = {}
+
+
+class _WorkerRunState extends RefCounted:
+	var map: Object = null
+	var cancelled: bool = false
+	var success: bool = false
 
 
 func _ready() -> void:
@@ -144,7 +160,14 @@ func _get_configuration_warnings() -> PackedStringArray:
 
 
 func _exit_tree() -> void:
-	_wait_for_worker()
+	_cancel_collision_queue()
+	_cancel_and_wait_worker()
+
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_PREDELETE:
+		_cancel_collision_queue()
+		_cancel_and_wait_worker()
 
 
 func _process(_delta: float) -> void:
@@ -152,7 +175,15 @@ func _process(_delta: float) -> void:
 		if WorkerThreadPool.is_task_completed(_worker_task_id):
 			WorkerThreadPool.wait_for_task_completion(_worker_task_id)
 			_worker_task_id = -1
-			_finalize_solved_map(_worker_success)
+			var state := _worker_run_state
+			_worker_run_state = null
+			if state != null and not state.cancelled:
+				_map = state.map
+				_finalize_solved_map(state.success, false)
+		return
+
+	if _collision_cursor < _collision_pending_chunks.size():
+		_process_collision_budget()
 		return
 
 	if not _live_active or _map == null:
@@ -200,9 +231,36 @@ func _process(_delta: float) -> void:
 		if _map.failed_cells > 0:
 			push_warning("WfcTerrain: finished with %d uncollapsed/contradicted cell(s)." % _map.failed_cells)
 		if generate_collision:
-			_build_collision_bodies()
+			_start_collision_build(false)
 		generation_completed.emit(_map.failed_cells == 0)
 		regenerated.emit()
+
+
+## Constrains cell `pos` to `constraint` before solving.
+## `constraint` may be a prototype index (`int`), an exact prototype ID (`String`/`StringName`),
+## a module family ID (matching all rotations of that module), or an Array of those forms.
+func pin_cell(pos: Vector3i, constraint: Variant) -> void:
+	_pinned_cells[pos] = constraint
+
+
+## Removes any pre-pinned constraint on cell `pos`.
+func unpin_cell(pos: Vector3i) -> void:
+	_pinned_cells.erase(pos)
+
+
+## Clears all pre-pinned cell constraints.
+func clear_pins() -> void:
+	_pinned_cells.clear()
+
+
+## Returns true if cell `pos` has a pre-pinned constraint.
+func has_pinned_cell(pos: Vector3i) -> bool:
+	return _pinned_cells.has(pos)
+
+
+## Returns a shallow copy of the current pinned cell constraints (`Vector3i -> constraint`).
+func get_pinned_cells() -> Dictionary:
+	return _pinned_cells.duplicate()
 
 
 ## Rebuilds the WFC terrain using the current `tileset` and settings.
@@ -211,9 +269,9 @@ func regenerate() -> void:
 
 
 ## Starts WFC generation. Pass `force_sync = true` (or call `generate_sync()`) to block
-## until the full map is solved and rendered.
+## until the full map is solved, rendered, and collision-cooked.
 func generate(force_sync: bool = false) -> void:
-	_wait_for_worker()
+	_cancel_and_wait_worker()
 	_live_active = false
 	_clear_visuals()
 
@@ -227,23 +285,47 @@ func generate(force_sync: bool = false) -> void:
 
 	_gen_start_msec = Time.get_ticks_msec()
 	_last_chunk_reported = 0
-	_map = WfcMapScript.new(tileset, map_size, chunk_size, chunk_overlap, seed, max_retries, max_map_retries)
+	WfcMapScript.CellScript.preinit_tables()
+	var new_map = WfcMapScript.new(
+		tileset,
+		map_size,
+		chunk_size,
+		chunk_overlap,
+		seed,
+		max_retries,
+		max_map_retries,
+		_pinned_cells
+	)
 	_ensure_visual_root()
 
 	if live_mode and not force_sync:
+		_map = new_map
 		_live_active = true
 		_init_live_mesh_batches()
 		if show_uncollapsed_preview:
 			_init_live_preview_multimesh()
 		return
 
-	if use_worker_thread and not force_sync and not OS.has_feature("headless"):
-		_worker_success = false
-		_worker_task_id = WorkerThreadPool.add_task(_worker_solve_task)
-		return
+	var can_use_worker := (
+		use_worker_thread
+		and not force_sync
+		and not OS.has_feature("headless")
+		and not (OS.has_feature("web") and not OS.has_feature("threads"))
+	)
+	if can_use_worker:
+		_map = null
+		var state := _WorkerRunState.new()
+		state.map = new_map
+		var tid := WorkerThreadPool.add_task(_worker_solve_task.bind(state), false, "WFC solve")
+		if tid != -1:
+			_worker_run_state = state
+			_worker_task_id = tid
+			return
+		push_warning("WfcTerrain: WorkerThreadPool.add_task failed; falling back to synchronous solve.")
 
+	_map = new_map
 	var ok: bool = _map.solve_all()
-	_finalize_solved_map(ok)
+	_finalize_solved_map(ok, force_sync)
 
 
 ## Runs synchronous deterministic generation and returns true if all cells collapsed cleanly.
@@ -256,8 +338,13 @@ func is_generating() -> bool:
 	return _live_active or _worker_task_id != -1
 
 
+## Returns true while frame-budgeted collision chunk cooking is still in progress.
+func is_building_collision() -> bool:
+	return _collision_cursor < _collision_pending_chunks.size()
+
+
 func get_cell_prototype(pos: Vector3i) -> WfcPrototype:
-	if _map == null or tileset == null:
+	if _worker_task_id != -1 or _map == null or tileset == null:
 		return null
 	var cell = _map.get_cell(pos)
 	if cell == null or cell.entropy != 1 or cell.collapsed_index < 0:
@@ -265,12 +352,20 @@ func get_cell_prototype(pos: Vector3i) -> WfcPrototype:
 	return tileset.prototypes[cell.collapsed_index]
 
 
+## Computes the local Transform3D for a cell at `pos` with Y-rotation quarter-turns `mesh_rotation` (0..3).
+func get_cell_transform(pos: Vector3i, mesh_rotation: int = 0) -> Transform3D:
+	var csize := tileset.cell_size if tileset != null else Vector3.ONE
+	var center := (Vector3(pos) + Vector3(0.5, 0.5, 0.5)) * csize
+	var basis := Basis(Vector3.UP, float(posmod(mesh_rotation, 4)) * PI * 0.5)
+	return Transform3D(basis, center)
+
+
 func get_map_size() -> Vector3i:
 	return map_size
 
 
 func get_stats() -> Dictionary:
-	if _map == null:
+	if _worker_task_id != -1 or _map == null:
 		return {
 			"collapsed_cells": 0,
 			"total_cells": 0,
@@ -288,9 +383,9 @@ func get_stats() -> Dictionary:
 
 
 ## Validates that every adjacent collapsed pair in the current map satisfies `valid_neighbors`.
-## Returns the number of invalid neighbor pairs (0 means 100% valid).
+## Returns the number of invalid neighbor pairs (0 means 100% valid), or -1 if unavailable/solving.
 func validate_adjacency() -> int:
-	if _map == null or tileset == null:
+	if _worker_task_id != -1 or _map == null or tileset == null:
 		return -1
 	var bits_per_word: int = WfcMapScript.CellScript.BITS_PER_WORD
 	var nmasks: Array = _map.neighbor_masks
@@ -322,18 +417,22 @@ func validate_adjacency() -> int:
 	return violations
 
 
-func _worker_solve_task() -> void:
-	if _map != null:
-		_worker_success = _map.solve_all()
+static func _worker_solve_task(state: _WorkerRunState) -> void:
+	if state == null or state.cancelled or state.map == null:
+		return
+	state.success = state.map.solve_all(state)
 
 
-func _wait_for_worker() -> void:
+func _cancel_and_wait_worker() -> void:
+	if _worker_run_state != null:
+		_worker_run_state.cancelled = true
 	if _worker_task_id != -1:
 		WorkerThreadPool.wait_for_task_completion(_worker_task_id)
 		_worker_task_id = -1
+	_worker_run_state = null
 
 
-func _finalize_solved_map(ok: bool) -> void:
+func _finalize_solved_map(ok: bool, force_sync: bool = false) -> void:
 	_last_elapsed_ms = float(Time.get_ticks_msec() - _gen_start_msec)
 	if _map == null:
 		generation_completed.emit(false)
@@ -343,7 +442,7 @@ func _finalize_solved_map(ok: bool) -> void:
 
 	_build_batched_visuals()
 	if generate_collision:
-		_build_collision_bodies()
+		_start_collision_build(force_sync)
 
 	for c_idx in _map.chunks.size():
 		chunk_completed.emit(c_idx)
@@ -360,7 +459,15 @@ func _ensure_visual_root() -> void:
 	add_child(_visual_root)
 
 
+func _cancel_collision_queue() -> void:
+	_collision_pending_chunks.clear()
+	_collision_cursor = 0
+	_collision_visited.clear()
+	_collision_faces_cache.clear()
+
+
 func _clear_visuals() -> void:
+	_cancel_collision_queue()
 	_live_cell_nodes.clear()
 	_live_mesh_batches.clear()
 	_live_cell_entries.clear()
@@ -375,10 +482,11 @@ func _clear_visuals() -> void:
 
 
 func _cell_transform(pos: Vector3i, mesh_rot: int) -> Transform3D:
-	var csize := tileset.cell_size
-	var center := (Vector3(pos) + Vector3(0.5, 0.5, 0.5)) * csize
-	var basis := Basis(Vector3.UP, float(mesh_rot % 4) * PI * 0.5)
-	return Transform3D(basis, center)
+	return get_cell_transform(pos, mesh_rot)
+
+
+static func _batch_key(mesh_res: Mesh, cast_shadow: bool) -> int:
+	return (mesh_res.get_instance_id() << 1) | (1 if cast_shadow else 0)
 
 
 func _build_batched_visuals() -> void:
@@ -392,20 +500,28 @@ func _build_batched_visuals() -> void:
 				var proto := get_cell_prototype(pos)
 				if proto == null or proto.is_empty:
 					continue
-				var xform := _cell_transform(pos, proto.mesh_rotation)
+				var xform := get_cell_transform(pos, proto.mesh_rotation)
 				if proto.scene != null:
 					var inst := proto.scene.instantiate()
 					if inst is Node3D:
 						(inst as Node3D).transform = xform
 					_visual_root.add_child(inst)
 				elif proto.mesh != null:
-					if not mesh_buckets.has(proto.mesh):
-						mesh_buckets[proto.mesh] = []
-					(mesh_buckets[proto.mesh] as Array).append(xform)
+					var bkey := _batch_key(proto.mesh, proto.cast_shadow)
+					if not mesh_buckets.has(bkey):
+						mesh_buckets[bkey] = {
+							"mesh": proto.mesh,
+							"cast_shadow": proto.cast_shadow,
+							"xforms": [],
+						}
+					(mesh_buckets[bkey]["xforms"] as Array).append(xform)
 
 	var bucket_idx := 0
-	for mesh_res in mesh_buckets.keys():
-		var xforms: Array = mesh_buckets[mesh_res]
+	for bkey in mesh_buckets.keys():
+		var bucket: Dictionary = mesh_buckets[bkey]
+		var mesh_res: Mesh = bucket["mesh"]
+		var cast_shadow: bool = bool(bucket["cast_shadow"])
+		var xforms: Array = bucket["xforms"]
 		var mm := MultiMesh.new()
 		mm.transform_format = MultiMesh.TRANSFORM_3D
 		mm.mesh = mesh_res
@@ -416,57 +532,110 @@ func _build_batched_visuals() -> void:
 		var mmi := MultiMeshInstance3D.new()
 		mmi.name = "Batch_%d" % bucket_idx
 		mmi.multimesh = mm
+		mmi.cast_shadow = (
+			GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+			if cast_shadow
+			else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		)
 		_visual_root.add_child(mmi)
 		bucket_idx += 1
 
 
-func _build_collision_bodies() -> void:
+func _start_collision_build(force_sync: bool) -> void:
+	_cancel_collision_queue()
 	if _map == null or tileset == null:
 		return
 	_ensure_visual_root()
+	if force_sync or collision_chunks_per_frame <= 0:
+		for c_idx in _map.chunks.size():
+			_cook_collision_chunk(c_idx)
+		_collision_visited.clear()
+		_collision_faces_cache.clear()
+		collision_completed.emit()
+		return
 
-	var visited := {}
-	var mesh_faces_cache := {}
+	_collision_pending_chunks.resize(_map.chunks.size())
 	for c_idx in _map.chunks.size():
-		var chunk = _map.chunks[c_idx]
-		var faces := PackedVector3Array()
-		var c_start: Vector3i = chunk.position
-		var c_end: Vector3i = chunk.position + chunk.size
-		for x in range(c_start.x, c_end.x):
-			for y in range(c_start.y, c_end.y):
-				for z in range(c_start.z, c_end.z):
-					var pos := Vector3i(x, y, z)
-					if visited.has(pos):
-						continue
-					visited[pos] = true
-					var proto := get_cell_prototype(pos)
-					if proto == null or proto.is_empty or proto.mesh == null:
-						continue
-					var mesh_faces: PackedVector3Array
-					if mesh_faces_cache.has(proto.mesh):
-						mesh_faces = mesh_faces_cache[proto.mesh]
-					else:
-						mesh_faces = proto.mesh.get_faces()
-						mesh_faces_cache[proto.mesh] = mesh_faces
-					if mesh_faces.is_empty():
-						continue
-					var xform := _cell_transform(pos, proto.mesh_rotation)
-					for v in mesh_faces:
-						faces.append(xform * v)
+		_collision_pending_chunks[c_idx] = c_idx
+	if _collision_pending_chunks.is_empty():
+		collision_completed.emit()
 
-		if faces.is_empty():
-			continue
 
-		var shape := ConcavePolygonShape3D.new()
-		shape.set_faces(faces)
-		var col := CollisionShape3D.new()
-		col.shape = shape
-		var body := StaticBody3D.new()
-		body.name = "ChunkCollision_%d" % c_idx
-		body.collision_layer = collision_layer
-		body.collision_mask = collision_mask
-		body.add_child(col)
-		_visual_root.add_child(body)
+func _process_collision_budget() -> void:
+	if _map == null or tileset == null:
+		_cancel_collision_queue()
+		return
+	var budget := maxi(1, collision_chunks_per_frame)
+	var done := 0
+	var total := _collision_pending_chunks.size()
+	while done < budget and _collision_cursor < total:
+		var c_idx: int = _collision_pending_chunks[_collision_cursor]
+		_collision_cursor += 1
+		_cook_collision_chunk(c_idx)
+		done += 1
+	if _collision_cursor >= total:
+		_collision_pending_chunks.clear()
+		_collision_cursor = 0
+		_collision_visited.clear()
+		_collision_faces_cache.clear()
+		collision_completed.emit()
+
+
+func _cook_collision_chunk(c_idx: int) -> void:
+	var chunk = _map.chunks[c_idx]
+	var c_start: Vector3i = chunk.position
+	var c_end: Vector3i = chunk.position + chunk.size
+	var entries: Array = []
+	var total_verts := 0
+
+	for x in range(c_start.x, c_end.x):
+		for y in range(c_start.y, c_end.y):
+			for z in range(c_start.z, c_end.z):
+				var pos := Vector3i(x, y, z)
+				if _collision_visited.has(pos):
+					continue
+				_collision_visited[pos] = true
+				var proto := get_cell_prototype(pos)
+				if proto == null or proto.is_empty or proto.mesh == null:
+					continue
+				var mesh_faces: PackedVector3Array
+				if _collision_faces_cache.has(proto.mesh):
+					mesh_faces = _collision_faces_cache[proto.mesh]
+				else:
+					mesh_faces = proto.mesh.get_faces()
+					_collision_faces_cache[proto.mesh] = mesh_faces
+				if mesh_faces.is_empty():
+					continue
+				entries.append([pos, proto.mesh_rotation, mesh_faces])
+				total_verts += mesh_faces.size()
+
+	if total_verts == 0:
+		return
+
+	var faces := PackedVector3Array()
+	faces.resize(total_verts)
+	var vi := 0
+	for entry in entries:
+		var xform := get_cell_transform(entry[0], int(entry[1]))
+		var mf: PackedVector3Array = entry[2]
+		for j in mf.size():
+			faces[vi] = xform * mf[j]
+			vi += 1
+
+	var shape := ConcavePolygonShape3D.new()
+	shape.set_faces(faces)
+	var col := CollisionShape3D.new()
+	col.shape = shape
+	var body := StaticBody3D.new()
+	body.name = "ChunkCollision_%d" % c_idx
+	body.collision_layer = collision_layer
+	body.collision_mask = collision_mask
+	body.add_child(col)
+	_visual_root.add_child(body)
+
+
+func _build_collision_bodies() -> void:
+	_start_collision_build(true)
 
 
 func _init_live_mesh_batches() -> void:
@@ -474,12 +643,18 @@ func _init_live_mesh_batches() -> void:
 		return
 	for p: WfcPrototype in tileset.prototypes:
 		if p != null and not p.is_empty and p.scene == null and p.mesh != null:
-			_get_or_create_live_batch(p.mesh)
+			_get_or_create_live_batch(p.mesh, p.cast_shadow)
+	if _map != null:
+		for pos: Vector3i in _map._cell_positions:
+			var cell = _map.get_cell(pos)
+			if cell != null and cell.entropy == 1:
+				_update_live_cell_visual(pos, cell)
 
 
-func _get_or_create_live_batch(mesh_res: Mesh) -> Dictionary:
-	if _live_mesh_batches.has(mesh_res):
-		return _live_mesh_batches[mesh_res]
+func _get_or_create_live_batch(mesh_res: Mesh, cast_shadow: bool) -> Dictionary:
+	var bkey := _batch_key(mesh_res, cast_shadow)
+	if _live_mesh_batches.has(bkey):
+		return _live_mesh_batches[bkey]
 	var mm := MultiMesh.new()
 	mm.transform_format = MultiMesh.TRANSFORM_3D
 	mm.mesh = mesh_res
@@ -489,6 +664,11 @@ func _get_or_create_live_batch(mesh_res: Mesh) -> Dictionary:
 	var mmi := MultiMeshInstance3D.new()
 	mmi.name = "Batch_%d" % _live_mesh_batches.size()
 	mmi.multimesh = mm
+	mmi.cast_shadow = (
+		GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+		if cast_shadow
+		else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	)
 	_visual_root.add_child(mmi)
 
 	var slots: Array[Vector3i] = []
@@ -498,8 +678,9 @@ func _get_or_create_live_batch(mesh_res: Mesh) -> Dictionary:
 		"mm": mm,
 		"count": 0,
 		"slots": slots,
+		"key": bkey,
 	}
-	_live_mesh_batches[mesh_res] = batch
+	_live_mesh_batches[bkey] = batch
 	return batch
 
 
@@ -508,7 +689,7 @@ func _remove_live_mesh_entry(pos: Vector3i) -> void:
 		return
 	var entry: Dictionary = _live_cell_entries[pos]
 	_live_cell_entries.erase(pos)
-	var batch: Dictionary = _live_mesh_batches[entry["mesh"]]
+	var batch: Dictionary = _live_mesh_batches[entry["key"]]
 	var mm: MultiMesh = batch["mm"]
 	var count: int = batch["count"]
 	var slot: int = entry["slot"]
@@ -545,7 +726,7 @@ func _update_live_cell_visual(pos: Vector3i, cell) -> void:
 		_remove_live_mesh_entry(pos)
 		return
 
-	var xform := _cell_transform(pos, proto.mesh_rotation)
+	var xform := get_cell_transform(pos, proto.mesh_rotation)
 	if proto.scene != null:
 		_remove_live_mesh_entry(pos)
 		var inst := proto.scene.instantiate()
@@ -554,14 +735,15 @@ func _update_live_cell_visual(pos: Vector3i, cell) -> void:
 		_visual_root.add_child(inst)
 		_live_cell_nodes[pos] = inst
 	elif proto.mesh != null:
+		var bkey := _batch_key(proto.mesh, proto.cast_shadow)
 		if _live_cell_entries.has(pos):
 			var prev: Dictionary = _live_cell_entries[pos]
-			if prev["mesh"] == proto.mesh:
-				var prev_mm: MultiMesh = _live_mesh_batches[proto.mesh]["mm"]
+			if prev["key"] == bkey:
+				var prev_mm: MultiMesh = _live_mesh_batches[bkey]["mm"]
 				prev_mm.set_instance_transform(int(prev["slot"]), xform)
 				return
 			_remove_live_mesh_entry(pos)
-		var batch := _get_or_create_live_batch(proto.mesh)
+		var batch := _get_or_create_live_batch(proto.mesh, proto.cast_shadow)
 		var mm: MultiMesh = batch["mm"]
 		var count: int = batch["count"]
 		var slots: Array[Vector3i] = batch["slots"]
@@ -577,7 +759,7 @@ func _update_live_cell_visual(pos: Vector3i, cell) -> void:
 			slots.resize(new_cap)
 		mm.set_instance_transform(count, xform)
 		slots[count] = pos
-		_live_cell_entries[pos] = {"mesh": proto.mesh, "slot": count}
+		_live_cell_entries[pos] = {"key": bkey, "slot": count}
 		count += 1
 		batch["count"] = count
 		mm.visible_instance_count = count

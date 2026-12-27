@@ -188,17 +188,18 @@ func select_lowest_entropy_index(map_ref, rng: RandomNumberGenerator) -> int:
 	while e <= max_e:
 		var bucket: Array = _buckets[e]
 		if not bucket.is_empty():
-			var alive: Array[int] = []
-			for idx: int in bucket:
+			var write := 0
+			for i in bucket.size():
+				var idx: int = bucket[i]
 				if cells[idx].entropy == e:
-					alive.append(idx)
-			bucket.clear()
-			if not alive.is_empty():
-				_buckets[e] = alive
+					bucket[write] = idx
+					write += 1
+			bucket.resize(write)
+			if write > 0:
 				_min_bucket_entropy = e
-				if alive.size() == 1:
-					return alive[0]
-				return alive[rng.randi_range(0, alive.size() - 1)]
+				if write == 1:
+					return bucket[0]
+				return bucket[rng.randi_range(0, write - 1)]
 		e += 1
 	_min_bucket_entropy = max_e + 1
 	return -1
@@ -262,26 +263,141 @@ func propagate_indices(
 			prop_stamp[idx] = stamp
 			if q_len >= prop_queue.size():
 				prop_queue.resize(maxi(16, prop_queue.size() * 2))
+				map_ref._prop_queue = prop_queue
 			prop_queue[q_len] = idx
 			q_len += 1
 
 	var cells: Array = map_ref._cells
 	var positions: Array[Vector3i] = map_ref._cell_positions
 	var neighbor_idx: PackedInt32Array = map_ref._neighbor_idx
-	var word_count: int = map_ref.word_count
-	var neighbor_masks: Array = map_ref.neighbor_masks
-	var allowed: PackedInt32Array = map_ref._allowed_scratch
 	var use_buckets := not _buckets.is_empty()
 	var use_dirty := dirty_id > 0 and not dirty_stamp.is_empty()
 	var max_bucket := _buckets.size() - 1
 	var head := 0
+
+	if map_ref.use_u60:
+		var neighbor_u60: PackedInt64Array = map_ref.neighbor_u60
+		var rev_neighbor_u60: PackedInt64Array = map_ref.rev_neighbor_u60
+		var active_protos: PackedInt32Array = map_ref._active_protos_scratch
+		var debruijn := CellScript._DEBRUIJN32
+		while head < q_len:
+			var idx := prop_queue[head]
+			head += 1
+			prop_stamp[idx] = 0
+
+			var cell: CellScript = cells[idx]
+			var c_ent: int = cell.entropy
+			if c_ent == 0:
+				return false
+
+			var base_n := idx * 6
+			if c_ent == 1:
+				var c_base := cell.collapsed_index * 6
+				for d_idx in 6:
+					var nidx := neighbor_idx[base_n + d_idx]
+					if nidx < 0 or _in_chunk[nidx] == 0:
+						continue
+					var ncell: CellScript = cells[nidx]
+					var nbits: int = ncell.bits60
+					if nbits == 0:
+						return false
+					var next_bits: int = nbits & neighbor_u60[c_base + d_idx]
+					if next_bits != nbits:
+						if next_bits == 0:
+							ncell.set_bits60(0)
+							return false
+						ncell.set_bits60(next_bits)
+						var ne: int = ncell.entropy
+						if use_buckets and ne >= 2 and ne <= max_bucket:
+							(_buckets[ne] as Array).append(nidx)
+							if ne < _min_bucket_entropy:
+								_min_bucket_entropy = ne
+						if use_dirty and dirty_stamp[nidx] != dirty_id:
+							dirty_stamp[nidx] = dirty_id
+							dirty_list.append(nidx)
+						elif track_changes:
+							changed_out.append(positions[nidx])
+						if prop_stamp[nidx] != stamp:
+							prop_stamp[nidx] = stamp
+							if q_len >= prop_queue.size():
+								prop_queue.resize(maxi(16, prop_queue.size() * 2))
+								map_ref._prop_queue = prop_queue
+							prop_queue[q_len] = nidx
+							q_len += 1
+			else:
+				var cbits: int = cell.bits60
+				var p_count := 0
+				var unpacked := false
+				for d_idx in 6:
+					var nidx := neighbor_idx[base_n + d_idx]
+					if nidx < 0 or _in_chunk[nidx] == 0:
+						continue
+					var ncell: CellScript = cells[nidx]
+					var nent: int = ncell.entropy
+					if nent == 0:
+						return false
+					if nent == 1:
+						if (cbits & rev_neighbor_u60[ncell.collapsed_index * 6 + d_idx]) == 0:
+							ncell.set_bits60(0)
+							return false
+						continue
+					if not unpacked:
+						unpacked = true
+						var lo := cbits & 0x3FFFFFFF
+						while lo != 0:
+							var lsb := lo & -lo
+							active_protos[p_count] = debruijn[((lsb * 0x077CB531) & 0xFFFFFFFF) >> 27] * 6
+							p_count += 1
+							lo &= lo - 1
+						var hi := cbits >> 30
+						while hi != 0:
+							var lsb := hi & -hi
+							active_protos[p_count] = (30 + debruijn[((lsb * 0x077CB531) & 0xFFFFFFFF) >> 27]) * 6
+							p_count += 1
+							hi &= hi - 1
+					var nbits: int = ncell.bits60
+					var allowed60 := 0
+					for pi in p_count:
+						allowed60 |= neighbor_u60[active_protos[pi] + d_idx]
+						if (allowed60 & nbits) == nbits:
+							break
+					var next_bits := nbits & allowed60
+					if next_bits != nbits:
+						if next_bits == 0:
+							ncell.set_bits60(0)
+							return false
+						ncell.set_bits60(next_bits)
+						var ne: int = ncell.entropy
+						if use_buckets and ne >= 2 and ne <= max_bucket:
+							(_buckets[ne] as Array).append(nidx)
+							if ne < _min_bucket_entropy:
+								_min_bucket_entropy = ne
+						if use_dirty and dirty_stamp[nidx] != dirty_id:
+							dirty_stamp[nidx] = dirty_id
+							dirty_list.append(nidx)
+						elif track_changes:
+							changed_out.append(positions[nidx])
+						if prop_stamp[nidx] != stamp:
+							prop_stamp[nidx] = stamp
+							if q_len >= prop_queue.size():
+								prop_queue.resize(maxi(16, prop_queue.size() * 2))
+								map_ref._prop_queue = prop_queue
+							prop_queue[q_len] = nidx
+							q_len += 1
+		return true
+
+	var word_count: int = map_ref.word_count
+	var neighbor_masks: Array = map_ref.neighbor_masks
+	var allowed: PackedInt32Array = map_ref._allowed_scratch
+	var active_protos_mw: PackedInt32Array = map_ref._active_protos_scratch
+	var debruijn_mw := CellScript._DEBRUIJN32
 
 	while head < q_len:
 		var idx := prop_queue[head]
 		head += 1
 		prop_stamp[idx] = 0
 
-		var cell = cells[idx]
+		var cell: CellScript = cells[idx]
 		var c_ent: int = cell.entropy
 		if c_ent == 0:
 			return false
@@ -293,7 +409,7 @@ func propagate_indices(
 				var nidx := neighbor_idx[base_n + d_idx]
 				if nidx < 0 or _in_chunk[nidx] == 0:
 					continue
-				var ncell = cells[nidx]
+				var ncell: CellScript = cells[nidx]
 				if ncell.entropy == 0:
 					return false
 				var res: int = ncell.intersect_mask(single_dirs[d_idx])
@@ -314,29 +430,33 @@ func propagate_indices(
 						prop_stamp[nidx] = stamp
 						if q_len >= prop_queue.size():
 							prop_queue.resize(maxi(16, prop_queue.size() * 2))
+							map_ref._prop_queue = prop_queue
 						prop_queue[q_len] = nidx
 						q_len += 1
 		else:
 			var cmask: PackedInt32Array = cell.mask
+			var p_count := 0
+			for w in word_count:
+				var word := cmask[w]
+				var base := w * CellScript.BITS_PER_WORD
+				while word != 0:
+					var lsb := word & -word
+					active_protos_mw[p_count] = base + debruijn_mw[((lsb * 0x077CB531) & 0xFFFFFFFF) >> 27]
+					p_count += 1
+					word &= word - 1
 			for d_idx in 6:
 				var nidx := neighbor_idx[base_n + d_idx]
 				if nidx < 0 or _in_chunk[nidx] == 0:
 					continue
-				var ncell = cells[nidx]
+				var ncell: CellScript = cells[nidx]
 				if ncell.entropy == 0:
 					return false
 
 				allowed.fill(0)
-				for w in word_count:
-					var word := cmask[w]
-					var base := w * CellScript.BITS_PER_WORD
-					while word != 0:
-						var lsb := word & -word
-						var pidx := base + CellScript._ctz30(lsb)
-						var p_neigh: PackedInt32Array = neighbor_masks[pidx][d_idx]
-						for mw in word_count:
-							allowed[mw] |= p_neigh[mw]
-						word &= word - 1
+				for pi in p_count:
+					var p_neigh: PackedInt32Array = neighbor_masks[active_protos_mw[pi]][d_idx]
+					for mw in word_count:
+						allowed[mw] |= p_neigh[mw]
 
 				var res: int = ncell.intersect_mask(allowed)
 				if res == -1:
@@ -356,6 +476,7 @@ func propagate_indices(
 						prop_stamp[nidx] = stamp
 						if q_len >= prop_queue.size():
 							prop_queue.resize(maxi(16, prop_queue.size() * 2))
+							map_ref._prop_queue = prop_queue
 						prop_queue[q_len] = nidx
 						q_len += 1
 

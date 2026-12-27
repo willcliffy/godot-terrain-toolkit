@@ -532,17 +532,9 @@ static func _build_heightmap_shape(src: HeightmapSourceScript, bounds: Rect2, w:
 	var shape := HeightMapShape3D.new()
 	shape.map_width = w
 	shape.map_depth = h
-	var data := PackedFloat32Array()
-	data.resize(w * h)
-	for zi in h:
-		var v := float(zi) / float(h - 1)
-		var wz := bounds.position.y + v * bounds.size.y
-		var row := zi * w
-		for xi in w:
-			var u := float(xi) / float(w - 1)
-			var wx := bounds.position.x + u * bounds.size.x
-			data[row + xi] = src.sample_height(wx, wz)
-	shape.map_data = data
+	var step_x := bounds.size.x / float(w - 1)
+	var step_z := bounds.size.y / float(h - 1)
+	shape.map_data = src.sample_grid(bounds.position.x, bounds.position.y, step_x, step_z, w, h)
 	return shape
 
 
@@ -946,18 +938,18 @@ static func _build_grid_arrays(
 	var step_z := area_size.y / float(cells_z)
 	var base_local := -area_size * 0.5 if centered_local else Vector2.ZERO
 
-	# Sample height grid with a 1-ring border halo so finite-difference normals
-	# reuse sampled vertices instead of calling sample_height() 5x per vertex.
+	# Sample height grid with a 1-ring border halo via batch sample_grid() so
+	# finite-difference normals reuse sampled vertices with minimal virtual dispatch.
 	var gw := w + 2
 	var gh := h + 2
-	var heights := PackedFloat32Array()
-	heights.resize(gw * gh)
-	for gzi in gh:
-		var wz := world_origin.y + float(gzi - 1) * step_z
-		var row := gzi * gw
-		for gxi in gw:
-			var wx := world_origin.x + float(gxi - 1) * step_x
-			heights[row + gxi] = src.sample_height(wx, wz)
+	var heights := src.sample_grid(
+		world_origin.x - step_x,
+		world_origin.y - step_z,
+		step_x,
+		step_z,
+		gw,
+		gh
+	)
 
 	var inv_2dx := 0.5 / maxf(step_x, 0.0001)
 	var inv_2dz := 0.5 / maxf(step_z, 0.0001)

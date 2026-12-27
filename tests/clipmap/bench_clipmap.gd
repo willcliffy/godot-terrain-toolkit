@@ -61,3 +61,51 @@ func bench_clipmap_build_update_and_queries() -> void:
 	cm.queue_free()
 	viewer.queue_free()
 	await wait_frames(2)
+
+
+func bench_high_res_mesh_and_collision() -> void:
+	var MeshBuilder := preload("res://addons/terrain_clipmap/clipmap_mesh_builder.gd")
+	measure_callable("clipmap_mesh_build_128_r6", func() -> void:
+		var m := MeshBuilder.build(128, 6, 1.0, 256.0)
+		assert(m != null and m.get_surface_count() == 6)
+	, 1, 5)
+
+	var w := 256
+	var h := 256
+	var img := Image.create(w, h, false, Image.FORMAT_RF)
+	for py in h:
+		for px in w:
+			var v := 0.5 + 0.5 * sin(float(px) * 0.1) * cos(float(py) * 0.1)
+			img.set_pixel(px, py, Color(v, v, v, 1.0))
+	var tex := ImageTexture.create_from_image(img)
+
+	var settings := ClipmapSettings.new()
+	settings.grid_resolution = 128
+	settings.ring_count = 6
+	settings.base_cell_size = 1.0
+	settings.heightmap = tex
+	settings.collision_radius_cells = 48
+	settings.collision_cell_size = 1.0
+
+	var viewer := Node3D.new()
+	scene_root.add_child(viewer)
+
+	var cm := ClipmapTerrain.new()
+	cm.settings = settings
+	cm.viewer = viewer
+	cm.generate_collision = true
+	cm.preview_in_editor = false
+	scene_root.add_child(cm)
+
+	var update_samples: Array[float] = []
+	for step in 16:
+		viewer.position = Vector3(float(step) * 32.0, 0.0, float(step) * 16.0)
+		var t0 := Time.get_ticks_usec()
+		cm.update_clipmap(true)
+		update_samples.append(float(Time.get_ticks_usec() - t0) / 1000.0)
+
+	record_samples("clipmap_rolling_col_97x97", update_samples)
+
+	cm.queue_free()
+	viewer.queue_free()
+	await wait_frames(2)

@@ -10,6 +10,7 @@ class _RingBuffers extends RefCounted:
 	var half_step: float
 	var inv_2n: float
 	var ring_meta: Vector2
+	var vert_count: int = 0
 	var vert_map: PackedInt32Array
 	var verts: PackedVector3Array
 	var normals: PackedVector3Array
@@ -25,23 +26,38 @@ class _RingBuffers extends RefCounted:
 		vert_map = PackedInt32Array()
 		vert_map.resize(table_side * table_side)
 		vert_map.fill(-1)
+		var q := p_n / 2
+		var inner_void := maxi(0, q - 1)
+		var max_verts := (p_n + 1) * (p_n + 1) - inner_void * inner_void + 2 * p_n
 		verts = PackedVector3Array()
+		verts.resize(max_verts)
 		normals = PackedVector3Array()
+		normals.resize(max_verts)
+		normals.fill(Vector3.UP)
 		uvs = PackedVector2Array()
+		uvs.resize(max_verts)
 		uv2s = PackedVector2Array()
+		uv2s.resize(max_verts)
+		uv2s.fill(ring_meta)
 
 	func get_or_add(gx2: int, gz2: int) -> int:
 		var key := (gz2 + n) * table_side + (gx2 + n)
 		var existing := vert_map[key]
 		if existing >= 0:
 			return existing
-		var idx := verts.size()
+		var idx := vert_count
+		vert_count += 1
 		vert_map[key] = idx
-		verts.append(Vector3(float(gx2) * half_step, 0.0, float(gz2) * half_step))
-		normals.append(Vector3.UP)
-		uvs.append(Vector2(float(gx2 + n) * inv_2n, float(gz2 + n) * inv_2n))
-		uv2s.append(ring_meta)
+		verts[idx] = Vector3(float(gx2) * half_step, 0.0, float(gz2) * half_step)
+		uvs[idx] = Vector2(float(gx2 + n) * inv_2n, float(gz2 + n) * inv_2n)
 		return idx
+
+	func trim() -> void:
+		if vert_count < verts.size():
+			verts.resize(vert_count)
+			normals.resize(vert_count)
+			uvs.resize(vert_count)
+			uv2s.resize(vert_count)
 
 
 ## Builds a clipmap ArrayMesh with `ring_count` surfaces (surface L = ring L) and an
@@ -75,13 +91,14 @@ static func _add_inner_grid(mesh: ArrayMesh, n: int, cell_size: float) -> void:
 	verts.resize(vert_count)
 	var normals := PackedVector3Array()
 	normals.resize(vert_count)
+	normals.fill(Vector3.UP)
 	var uvs := PackedVector2Array()
 	uvs.resize(vert_count)
 	var uv2s := PackedVector2Array()
 	uv2s.resize(vert_count)
+	uv2s.fill(Vector2(0.0, cell_size))
 
 	var inv_n := 1.0 / float(n)
-	var ring_meta := Vector2(0.0, cell_size)
 
 	for iz in range(side):
 		var gz := iz - half_n
@@ -92,9 +109,7 @@ static func _add_inner_grid(mesh: ArrayMesh, n: int, cell_size: float) -> void:
 			var gx := ix - half_n
 			var idx := row_base + ix
 			verts[idx] = Vector3(float(gx) * cell_size, 0.0, z)
-			normals[idx] = Vector3.UP
 			uvs[idx] = Vector2(float(ix) * inv_n, v_coord)
-			uv2s[idx] = ring_meta
 
 	var indices := PackedInt32Array()
 	indices.resize(n * n * 6)
@@ -124,51 +139,62 @@ static func _add_hollow_ring(mesh: ArrayMesh, n: int, base_cell_size: float, rin
 	var q := n / 4
 	var step := base_cell_size * float(1 << ring_idx)
 	var buf := _RingBuffers.new(n, step * 0.5, ring_idx, step)
+	var total_quads := n * n - (2 * q) * (2 * q)
+	var stitch_quads := 8 * q
 	var indices := PackedInt32Array()
+	indices.resize(total_quads * 6 + stitch_quads * 3)
+	var ii := 0
 
 	for iz in range(-half_n, half_n):
+		var iz2 := 2 * iz
+		var iz2_next := iz2 + 2
+		var in_q_z := iz >= -q and iz < q
 		for ix in range(-half_n, half_n):
-			if ix >= -q and ix < q and iz >= -q and iz < q:
+			if in_q_z and ix >= -q and ix < q:
 				continue
 
-			var p00 := buf.get_or_add(2 * ix, 2 * iz)
-			var p10 := buf.get_or_add(2 * (ix + 1), 2 * iz)
-			var p01 := buf.get_or_add(2 * ix, 2 * (iz + 1))
-			var p11 := buf.get_or_add(2 * (ix + 1), 2 * (iz + 1))
+			var ix2 := 2 * ix
+			var ix2_next := ix2 + 2
+			var p00 := buf.get_or_add(ix2, iz2)
+			var p10 := buf.get_or_add(ix2_next, iz2)
+			var p01 := buf.get_or_add(ix2, iz2_next)
+			var p11 := buf.get_or_add(ix2_next, iz2_next)
 
 			# Stitch inner-hole border quads with 3 triangles sharing the exact midpoint
 			# vertex of ring (ring_idx - 1), eliminating all T-junction cracks.
-			if ix == q and iz >= -q and iz < q:
-				var pm := buf.get_or_add(2 * q, 2 * iz + 1)
-				_push_tri(indices, p00, p10, pm)
-				_push_tri(indices, pm, p10, p11)
-				_push_tri(indices, pm, p11, p01)
-			elif ix == -q - 1 and iz >= -q and iz < q:
-				var pm := buf.get_or_add(-2 * q, 2 * iz + 1)
-				_push_tri(indices, p00, p10, pm)
-				_push_tri(indices, p00, pm, p01)
-				_push_tri(indices, pm, p11, p01)
+			if ix == q and in_q_z:
+				var pm := buf.get_or_add(2 * q, iz2 + 1)
+				indices[ii] = p00; indices[ii + 1] = p10; indices[ii + 2] = pm
+				indices[ii + 3] = pm; indices[ii + 4] = p10; indices[ii + 5] = p11
+				indices[ii + 6] = pm; indices[ii + 7] = p11; indices[ii + 8] = p01
+				ii += 9
+			elif ix == -q - 1 and in_q_z:
+				var pm := buf.get_or_add(-2 * q, iz2 + 1)
+				indices[ii] = p00; indices[ii + 1] = p10; indices[ii + 2] = pm
+				indices[ii + 3] = p00; indices[ii + 4] = pm; indices[ii + 5] = p01
+				indices[ii + 6] = pm; indices[ii + 7] = p11; indices[ii + 8] = p01
+				ii += 9
 			elif iz == q and ix >= -q and ix < q:
-				var pm := buf.get_or_add(2 * ix + 1, 2 * q)
-				_push_tri(indices, p00, pm, p01)
-				_push_tri(indices, pm, p11, p01)
-				_push_tri(indices, pm, p10, p11)
+				var pm := buf.get_or_add(ix2 + 1, 2 * q)
+				indices[ii] = p00; indices[ii + 1] = pm; indices[ii + 2] = p01
+				indices[ii + 3] = pm; indices[ii + 4] = p11; indices[ii + 5] = p01
+				indices[ii + 6] = pm; indices[ii + 7] = p10; indices[ii + 8] = p11
+				ii += 9
 			elif iz == -q - 1 and ix >= -q and ix < q:
-				var pm := buf.get_or_add(2 * ix + 1, -2 * q)
-				_push_tri(indices, p00, p10, pm)
-				_push_tri(indices, p00, pm, p01)
-				_push_tri(indices, p10, p11, pm)
+				var pm := buf.get_or_add(ix2 + 1, -2 * q)
+				indices[ii] = p00; indices[ii + 1] = p10; indices[ii + 2] = pm
+				indices[ii + 3] = p00; indices[ii + 4] = pm; indices[ii + 5] = p01
+				indices[ii + 6] = p10; indices[ii + 7] = p11; indices[ii + 8] = pm
+				ii += 9
 			else:
-				_push_tri(indices, p00, p10, p01)
-				_push_tri(indices, p10, p11, p01)
+				indices[ii] = p00; indices[ii + 1] = p10; indices[ii + 2] = p01
+				indices[ii + 3] = p10; indices[ii + 4] = p11; indices[ii + 5] = p01
+				ii += 6
 
+	if ii != indices.size():
+		indices.resize(ii)
+	buf.trim()
 	_commit_surface(mesh, buf.verts, buf.normals, buf.uvs, buf.uv2s, indices)
-
-
-static func _push_tri(indices: PackedInt32Array, a: int, b: int, c: int) -> void:
-	indices.append(a)
-	indices.append(b)
-	indices.append(c)
 
 
 static func _commit_surface(

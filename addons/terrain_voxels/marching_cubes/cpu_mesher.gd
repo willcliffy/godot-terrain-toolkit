@@ -29,46 +29,83 @@ static func march(density: PackedFloat32Array, n: int, stride: int, iso: float, 
 	var d := n + 3 if padded else cells + 1
 	var padding := 1 if padded else 0
 	var grid_stride := stride if padded else 1
-	var index_offsets := PackedInt32Array()
-	var position_offsets := PackedVector3Array()
-	for c in CORNERS:
-		index_offsets.append(grid_stride * (c.x + d * (c.y + d * c.z)))
-		position_offsets.append(Vector3(c) * stride * voxel_size)
+	var o0 := 0
+	var o1 := grid_stride
+	var o2 := grid_stride * (1 + d * d)
+	var o3 := grid_stride * (d * d)
+	var o4 := grid_stride * d
+	var o5 := grid_stride * (1 + d)
+	var o6 := grid_stride * (1 + d + d * d)
+	var o7 := grid_stride * (d + d * d)
+
+	var cell_size := stride * voxel_size
+	var position_offsets := PackedVector3Array([
+		Vector3(0.0, 0.0, 0.0),
+		Vector3(cell_size, 0.0, 0.0),
+		Vector3(cell_size, 0.0, cell_size),
+		Vector3(0.0, 0.0, cell_size),
+		Vector3(0.0, cell_size, 0.0),
+		Vector3(cell_size, cell_size, 0.0),
+		Vector3(cell_size, cell_size, cell_size),
+		Vector3(0.0, cell_size, cell_size),
+	])
 
 	var values := PackedFloat32Array()
 	values.resize(8)
-	var cell_size := stride * voxel_size
 
-	var cap := 64
+	var cap := 256
 	faces.resize(cap)
 	var write_idx := 0
 
 	for cz in cells:
+		var z_off := d * (cz * grid_stride + padding)
+		var fz := float(cz) * cell_size
 		for cy in cells:
-			var row := padding + d * ((cy * grid_stride + padding) + d * (cz * grid_stride + padding))
+			var row := padding + d * ((cy * grid_stride + padding) + z_off)
+			var fy := float(cy) * cell_size
 			for cx in cells:
 				var base := row + cx * grid_stride
-				var cube := 0
-				for k in 8:
-					var v := density[base + index_offsets[k]]
-					values[k] = v
-					if v < iso:
-						cube |= 1 << k
+				var v0 := density[base + o0]
+				var v1 := density[base + o1]
+				var v2 := density[base + o2]
+				var v3 := density[base + o3]
+				var v4 := density[base + o4]
+				var v5 := density[base + o5]
+				var v6 := density[base + o6]
+				var v7 := density[base + o7]
+				var cube := (1 if v0 < iso else 0) \
+					| (2 if v1 < iso else 0) \
+					| (4 if v2 < iso else 0) \
+					| (8 if v3 < iso else 0) \
+					| (16 if v4 < iso else 0) \
+					| (32 if v5 < iso else 0) \
+					| (64 if v6 < iso else 0) \
+					| (128 if v7 < iso else 0)
 				if cube == 0 or cube == 255:
 					continue
 
-				var origin := Vector3(cx, cy, cz) * cell_size
+				values[0] = v0
+				values[1] = v1
+				values[2] = v2
+				values[3] = v3
+				values[4] = v4
+				values[5] = v5
+				values[6] = v6
+				values[7] = v7
+				var origin := Vector3(float(cx) * cell_size, fy, fz)
 				var start := offsets[cube]
-				var end := start + lengths[cube]
-				if write_idx + lengths[cube] > cap:
-					while write_idx + lengths[cube] > cap:
+				var tri_verts := lengths[cube]
+				var end := start + tri_verts
+				if write_idx + tri_verts > cap:
+					while write_idx + tri_verts > cap:
 						cap *= 2
 					faces.resize(cap)
 				for i in range(start, end):
 					var edge := lookup[i]
 					var a := edge_a[edge]
 					var b := edge_b[edge]
-					var t := (iso - values[a]) / (values[b] - values[a])
+					var va := values[a]
+					var t := (iso - va) / (values[b] - va)
 					faces[write_idx] = origin + position_offsets[a].lerp(position_offsets[b], t)
 					write_idx += 1
 	faces.resize(write_idx)

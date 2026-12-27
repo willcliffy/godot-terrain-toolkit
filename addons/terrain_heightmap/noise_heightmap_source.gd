@@ -41,5 +41,29 @@ func sample_height(x: float, z: float) -> float:
 	return base_height + amplitude * noise.get_noise_2d(x, z)
 
 
+func sample_grid(
+	origin_x: float,
+	origin_z: float,
+	step_x: float,
+	step_z: float,
+	gw: int,
+	gh: int
+) -> PackedFloat32Array:
+	var out := PackedFloat32Array()
+	out.resize(gw * gh)
+	var n := noise
+	var base := base_height
+	if n == null:
+		out.fill(base)
+		return out
+	var amp := amplitude
+	for zi in gh:
+		var wz := origin_z + float(zi) * step_z
+		var row := zi * gw
+		for xi in gw:
+			out[row + xi] = base + amp * n.get_noise_2d(origin_x + float(xi) * step_x, wz)
+	return out
+
+
 func snapshot() -> HeightmapSource:
 	return duplicate_deep(Resource.DEEP_DUPLICATE_ALL) as HeightmapSource
