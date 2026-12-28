@@ -163,6 +163,13 @@ var _streaming_stopped := false
 ## frames; cleared with each new snapshot and whenever it grows past the limit.
 var _surface_cache: Dictionary[Vector3i, bool] = {}
 const _SURFACE_CACHE_LIMIT := 65536
+var _cov_gx := PackedFloat64Array()
+var _cov_gy := PackedFloat64Array()
+var _cov_gz := PackedFloat64Array()
+var _coverage_epoch: int = 1
+var _last_cov_epoch: int = -1
+var _last_cov_pos: Vector3 = Vector3(INF, INF, INF)
+var _last_cov_radius: float = 0.0
 
 static func generation_enabled() -> bool:
 	return ProjectSettings.get_setting("terrain/marching_cubes_enabled", true)
@@ -208,6 +215,7 @@ func _sync_collision_layers() -> void:
 func _configure_generation() -> void:
 	_generation_settings = null
 	_surface_cache.clear()
+	_coverage_epoch += 1
 	if _is_enabled() and settings != null:
 		_generation_settings = settings.duplicate() as VoxelTerrainSettings
 		if settings.density != null:
@@ -297,6 +305,7 @@ func stop_streaming() -> void:
 	if _streaming_stopped:
 		return
 	_streaming_stopped = true
+	_coverage_epoch += 1
 	_discard_queued_work()
 
 ## True when no chunk work is queued or in flight: no worker task, no busy GPU batch,
@@ -326,6 +335,8 @@ func is_idle() -> bool:
 func covered_radius(local_position: Vector3) -> float:
 	if _streaming_stopped or _mesh_keys.is_empty():
 		return 0.0
+	if _last_cov_epoch == _coverage_epoch and _last_cov_pos == local_position:
+		return _last_cov_radius
 	var s := _generation_settings
 	if s == null or s.density == null:
 		return 0.0
@@ -333,45 +344,72 @@ func covered_radius(local_position: Vector3) -> float:
 	var cap := s.view_distance * size
 	if not cap > 0.0:
 		return 0.0
-	var lo := Vector3i(((local_position - Vector3.ONE * cap) / size).floor())
-	var hi := Vector3i(((local_position + Vector3.ONE * cap) / size).floor())
-	# Squared gap, per axis, from local_position to each chunk slab in [lo, hi].
-	var gaps: Array[PackedFloat64Array] = []
-	for axis in 3:
-		var p: float = local_position[axis]
-		var g := PackedFloat64Array()
-		for i in range(lo[axis], hi[axis] + 1):
-			var a := i * size
-			var gap := maxf(maxf(a - p, p - (a + size)), 0.0)
-			g.append(gap * gap)
-		gaps.append(g)
-	var gx := gaps[0]
-	var gy := gaps[1]
-	var gz := gaps[2]
+	var inv_size := 1.0 / size
+	var lx := floori((local_position.x - cap) * inv_size)
+	var ly := floori((local_position.y - cap) * inv_size)
+	var lz := floori((local_position.z - cap) * inv_size)
+	var hx := floori((local_position.x + cap) * inv_size)
+	var hy := floori((local_position.y + cap) * inv_size)
+	var hz := floori((local_position.z + cap) * inv_size)
+	var nx := hx - lx + 1
+	var ny := hy - ly + 1
+	var nz := hz - lz + 1
+	if _cov_gx.size() != nx:
+		_cov_gx.resize(nx)
+	if _cov_gy.size() != ny:
+		_cov_gy.resize(ny)
+	if _cov_gz.size() != nz:
+		_cov_gz.resize(nz)
+	var gx := _cov_gx
+	var gy := _cov_gy
+	var gz := _cov_gz
+	var px := local_position.x
+	var py := local_position.y
+	var pz := local_position.z
+	for i in nx:
+		var a := float(lx + i) * size
+		var gap := maxf(maxf(a - px, px - (a + size)), 0.0)
+		gx[i] = gap * gap
+	for j in ny:
+		var a := float(ly + j) * size
+		var gap := maxf(maxf(a - py, py - (a + size)), 0.0)
+		gy[j] = gap * gap
+	for k in nz:
+		var a := float(lz + k) * size
+		var gap := maxf(maxf(a - pz, pz - (a + size)), 0.0)
+		gz[k] = gap * gap
 
 	var best := cap * cap
-	for k in gz.size():
+	var mesh_keys := _mesh_keys
+	var chunks := _chunks
+	for k in nz:
 		var dz := gz[k]
 		if dz >= best:
 			continue
-		for j in gy.size():
+		var kz := lz + k
+		for j in ny:
 			var dzy := dz + gy[j]
 			if dzy >= best:
 				continue
-			for i in gx.size():
+			var ky := ly + j
+			for i in nx:
 				var d := dzy + gx[i]
 				if d >= best:
 					continue
-				var key := Vector3i(lo.x + i, lo.y + j, lo.z + k)
+				var key := Vector3i(lx + i, ky, kz)
 				var incomplete: bool
-				if _mesh_keys.has(key):
-					var chunk: Chunk = _chunks.get(key)
+				if mesh_keys.has(key):
+					var chunk: Chunk = chunks.get(key)
 					incomplete = chunk == null or not (chunk.has_mesh or chunk.empty)
 				else:
 					incomplete = _may_contain_surface(key)
 				if incomplete:
 					best = d
-	return sqrt(best)
+	var res := sqrt(best)
+	_last_cov_epoch = _coverage_epoch
+	_last_cov_pos = local_position
+	_last_cov_radius = res
+	return res
 
 ## Name of the active meshing backend: "gpu" when the GPU mesher is running, else "cpu".
 func meshing_backend() -> String:
@@ -435,6 +473,7 @@ func _update_wanted() -> void:
 	if cells == _last_viewer_cells:
 		return
 	_last_viewer_cells = cells
+	_coverage_epoch += 1
 
 	_mesh_keys.clear()
 	_collision_keys.clear()
@@ -643,6 +682,7 @@ func _drain_results() -> void:
 		chunk.job_running = false
 		if result.empty:
 			chunk.empty = true
+			_coverage_epoch += 1
 			_notify_completed(key, chunk)
 			continue
 		var heavy := false
@@ -720,6 +760,7 @@ func _apply_mesh(key: Vector3i, chunk: Chunk, positions: PackedVector3Array, nor
 		return
 	chunk.gpu_queued = false
 	chunk.has_mesh = true
+	_coverage_epoch += 1
 	if positions.is_empty():
 		return
 
@@ -768,5 +809,6 @@ func _free_chunk(key: Vector3i) -> void:
 	if chunk.mesh:
 		chunk.mesh.queue_free()
 	_chunks.erase(key)
+	_coverage_epoch += 1
 	if was_loaded:
 		chunk_unloaded.emit(key)

@@ -989,14 +989,40 @@ func _apply_zone_edits() -> void:
 ## (computed now that the edit has settled), updating the applied table. A zone
 ## that left the tree contributes only its old footprint — that is what reverts
 ## the terrain under a removed pad/road.
+func _capture_zone_footprint(z) -> Dictionary:
+	var aabb: Rect2
+	if z.has_method("influence_aabb"):
+		aabb = z.influence_aabb()
+	else:
+		var c: Vector2 = z.center_world()
+		var r: float = z.influence_radius()
+		aabb = Rect2(c.x - r, c.y - r, r * 2.0, r * 2.0)
+	if z is HexRoadPath3D:
+		var road := z as HexRoadPath3D
+		road._refresh_if_dirty()
+		return {
+			"kind": &"road",
+			"aabb": aabb,
+			"pts": road._query_pts.duplicate(),
+			"reach": road.road_width * 0.5 + road.falloff,
+		}
+	var c2: Vector2 = z.center_world()
+	return {
+		"kind": &"circle",
+		"aabb": aabb,
+		"cx": c2.x,
+		"cz": c2.y,
+		"r": float(z.influence_radius()),
+	}
+
+
 func _drain_zone_edits(pending_regions: Array, pending_zones: Array, registered: Array, applied: Dictionary) -> Array:
 	var out := pending_regions.duplicate()
 	pending_regions.clear()
 	for z in pending_zones:
 		if not is_instance_valid(z) or not registered.has(z) or not z.is_inside_tree():
 			continue
-		var c: Vector2 = z.center_world()
-		var reg := Vector3(c.x, c.y, z.influence_radius())
+		var reg := _capture_zone_footprint(z)
 		applied[z] = reg
 		out.append(reg)
 	pending_zones.clear()
@@ -1019,15 +1045,54 @@ func _record_regions(zones: Array, applied: Dictionary) -> void:
 	applied.clear()
 	for z in zones:
 		if is_instance_valid(z) and z.is_inside_tree():
-			var c: Vector2 = z.center_world()
-			applied[z] = Vector3(c.x, c.y, z.influence_radius())
+			applied[z] = _capture_zone_footprint(z)
 
 
-## True when p lies within `reach` of any region (Vector3: center xz + radius).
+## True when chunk center `p` (with dependency radius `reach`) intersects any edit region.
+## Uses tight AABB early-out and exact polyline-corridor distance for roads instead of
+## over-conservative bounding circles.
 func _hits_any(p: Vector2, regions: Array, reach: float) -> bool:
-	for reg in regions:
-		if Vector2(reg.x, reg.y).distance_to(p) <= reg.z + reach:
-			return true
+	for reg_var in regions:
+		if reg_var is Vector3:
+			var reg3 := reg_var as Vector3
+			var rr := reg3.z + reach
+			var dx := p.x - reg3.x
+			var dz := p.y - reg3.y
+			if dx * dx + dz * dz <= rr * rr:
+				return true
+			continue
+		var reg: Dictionary = reg_var
+		var aabb: Rect2 = reg["aabb"]
+		if not aabb.grow(reach).has_point(p):
+			continue
+		if reg["kind"] == &"road":
+			var pts: PackedVector2Array = reg["pts"]
+			var n_pts := pts.size()
+			if n_pts < 2:
+				continue
+			var max_d := float(reg["reach"]) + reach
+			var max_d2 := max_d * max_d
+			var px := p.x
+			var py := p.y
+			for i in n_pts - 1:
+				var a := pts[i]
+				var b := pts[i + 1]
+				var abx := b.x - a.x
+				var aby := b.y - a.y
+				var len2 := abx * abx + aby * aby
+				var t := 0.0
+				if len2 > 1e-12:
+					t = clampf(((px - a.x) * abx + (py - a.y) * aby) / len2, 0.0, 1.0)
+				var dx := px - (a.x + abx * t)
+				var dy := py - (a.y + aby * t)
+				if dx * dx + dy * dy <= max_d2:
+					return true
+		else:
+			var rr := float(reg["r"]) + reach
+			var dx := p.x - float(reg["cx"])
+			var dz := p.y - float(reg["cz"])
+			if dx * dx + dz * dz <= rr * rr:
+				return true
 	return false
 
 
@@ -1347,18 +1412,60 @@ func _current_snapshot() -> Dictionary:
 		return _snapshot
 	_ensure_noise()
 	var zone_snaps: Array = []
+	var snap_zone_grid: Dictionary = {}
+	var snap_clear_grid: Dictionary = {}
+	var z_cell_inv := 1.0 / _ZONE_GRID_CELL
 	for z in _zones:
 		if not is_instance_valid(z) or not z.is_inside_tree():
 			continue
 		if z.has_method("create_bake_snapshot"):
-			if z is HexRoadPath3D:
-				zone_snaps.append(z.create_bake_snapshot())
-			else:
-				zone_snaps.append(z.create_bake_snapshot(_zone_target(z)))
+			var zsnap: Dictionary = z.create_bake_snapshot() if z is HexRoadPath3D else z.create_bake_snapshot(_zone_target(z))
+			var zidx := zone_snaps.size()
+			zone_snaps.append(zsnap)
+			var zb: Rect2 = zsnap.get("influence_bounds", zsnap["bounds"])
+			var min_cx := floori(zb.position.x * z_cell_inv)
+			var max_cx := floori((zb.position.x + zb.size.x) * z_cell_inv)
+			var min_cz := floori(zb.position.y * z_cell_inv)
+			var max_cz := floori((zb.position.y + zb.size.y) * z_cell_inv)
+			var clears := bool(zsnap.get("clear_foliage", true))
+			for cx in range(min_cx, max_cx + 1):
+				for cz in range(min_cz, max_cz + 1):
+					var gkey := Vector2i(cx, cz)
+					var arr: Array = snap_zone_grid.get(gkey, [])
+					if arr.is_empty():
+						snap_zone_grid[gkey] = arr
+					arr.append(zidx)
+					if clears:
+						var carr: Array = snap_clear_grid.get(gkey, [])
+						if carr.is_empty():
+							snap_clear_grid[gkey] = carr
+						carr.append(zidx)
+	for gkey in snap_zone_grid:
+		snap_zone_grid[gkey] = PackedInt32Array(snap_zone_grid[gkey])
+	for gkey in snap_clear_grid:
+		snap_clear_grid[gkey] = PackedInt32Array(snap_clear_grid[gkey])
+
 	var tree_snaps: Array = []
+	var snap_tree_grid: Dictionary = {}
 	for z in _tree_skip_zones:
 		if is_instance_valid(z) and z.is_inside_tree() and z.has_method("create_bake_snapshot"):
-			tree_snaps.append(z.create_bake_snapshot())
+			var tzsnap: Dictionary = z.create_bake_snapshot()
+			var tidx := tree_snaps.size()
+			tree_snaps.append(tzsnap)
+			var tb: Rect2 = tzsnap["bounds"]
+			var min_cx := floori(tb.position.x * z_cell_inv)
+			var max_cx := floori((tb.position.x + tb.size.x) * z_cell_inv)
+			var min_cz := floori(tb.position.y * z_cell_inv)
+			var max_cz := floori((tb.position.y + tb.size.y) * z_cell_inv)
+			for cx in range(min_cx, max_cx + 1):
+				for cz in range(min_cz, max_cz + 1):
+					var gkey := Vector2i(cx, cz)
+					var arr: Array = snap_tree_grid.get(gkey, [])
+					if arr.is_empty():
+						snap_tree_grid[gkey] = arr
+					arr.append(tidx)
+	for gkey in snap_tree_grid:
+		snap_tree_grid[gkey] = PackedInt32Array(snap_tree_grid[gkey])
 
 	var foliage_snaps: Array = []
 	for layer in foliage_layers:
@@ -1376,6 +1483,13 @@ func _current_snapshot() -> Dictionary:
 		lattices_copy[n] = _lattice(n).duplicate()
 	var stamps_copy := {}
 	stamps_copy[chunk_level] = _stamp(chunk_level).duplicate()
+	var border_stamps_copy := {}
+	var bs := _border_stamp(chunk_level)
+	border_stamps_copy[chunk_level] = {
+		"indices": (bs["indices"] as PackedInt32Array).duplicate(),
+		"masks": (bs["masks"] as PackedByteArray).duplicate(),
+		"edge_count": bs["edge_count"],
+	}
 
 	var terrain_lut := _get_terrain_gradient_lut().duplicate()
 	var biome_snap := biome_profile.create_bake_snapshot(color_gradient) if biome_profile != null else {}
@@ -1403,9 +1517,14 @@ func _current_snapshot() -> Dictionary:
 		"tree_respect_frontier_fade": tree_respect_frontier_fade,
 		"foliage_layers": foliage_snaps,
 		"zones": zone_snaps,
+		"zone_grid": snap_zone_grid,
+		"clear_zone_grid": snap_clear_grid,
+		"zone_cell_inv": z_cell_inv,
 		"tree_zones": tree_snaps,
+		"tree_zone_grid": snap_tree_grid,
 		"lattices": lattices_copy,
 		"stamps": stamps_copy,
+		"border_stamps": border_stamps_copy,
 		"corner_cache": _corner_offsets_cache.duplicate(),
 	}
 	_snapshot_gen = _generation_id

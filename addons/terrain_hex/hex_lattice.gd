@@ -23,6 +23,8 @@ extends Node3D
 		if is_equal_approx(value, hex_size):
 			return
 		hex_size = value
+		_inv_hex_size = 1.0 / hex_size
+		_inv_075_r2 = 1.0 / (hex_size * hex_size * 0.75)
 		_corner_offsets_cache.clear()
 		_plain_offsets = PackedVector2Array()
 		if is_inside_tree():
@@ -43,6 +45,7 @@ extends Node3D
 			_rebuild()
 
 const SQRT3 := 1.7320508
+const INV_SQRT3 := 0.5773502691896257
 
 ## Neighbor offsets, fixed order. MUST stay paired with corner angles and the
 ## smoothing/wall index math (CRITICAL INVARIANT — see the corner/neighbor
@@ -71,6 +74,13 @@ var _lattices := {}
 
 ## Owned-offset stamp per sublattice level (see chunk_cells).
 var _stamps := {}
+
+## Precomputed border cell indices and 6-bit border edge masks per sublattice level.
+var _border_stamps := {}
+
+## Cached inverse hex_size constants for fast surface queries.
+var _inv_hex_size := 0.5
+var _inv_075_r2 := 1.0 / (2.0 * 2.0 * 0.75)
 
 ## corner_offsets results, keyed by Vector2(size, theta).
 var _corner_offsets_cache := {}
@@ -106,6 +116,7 @@ func partition_ring() -> int:
 func _recompute_lattice() -> void:
 	_lattices.clear()
 	_stamps.clear()
+	_border_stamps.clear()
 	var L := _lattice(chunk_level)
 	_la = L.la
 	_lb = L.lb
@@ -248,6 +259,37 @@ func _stamp(n: int) -> Array[Vector2i]:
 	return out
 
 
+## Precomputed border-cell indices (into `_stamp(n)`) and 6-bit border-edge masks
+## for chunk level `n`. Translation- and GBT-lattice-invariant across all LODs.
+func _border_stamp(n: int) -> Dictionary:
+	if _border_stamps.has(n):
+		return _border_stamps[n]
+	var stamp: Array[Vector2i] = _stamp(n)
+	var member := {}
+	for off in stamp:
+		member[off] = true
+	var indices := PackedInt32Array()
+	var masks := PackedByteArray()
+	var edge_count := 0
+	for i in stamp.size():
+		var off := stamp[i]
+		var mask := 0
+		for k in 6:
+			if not member.has(off + DIRECTIONS[(6 - k) % 6]):
+				mask |= 1 << k
+				edge_count += 1
+		if mask != 0:
+			indices.append(i)
+			masks.append(mask)
+	var entry := {
+		"indices": indices,
+		"masks": masks,
+		"edge_count": edge_count,
+	}
+	_border_stamps[n] = entry
+	return entry
+
+
 ## World-space spacing between adjacent chunk centers = the world length of the
 ## first sublattice generator g1' = (_la, _lc). (Level 2: 7*sqrt(3)*hex_size.)
 func chunk_spacing() -> float:
@@ -270,9 +312,26 @@ func axial_to_world(q: int, r: int) -> Vector2:
 
 ## World X/Z -> axial (q, r) via cube rounding.
 func world_to_axial(x: float, z: float) -> Vector2i:
-	var qf := (SQRT3 / 3.0 * x - 1.0 / 3.0 * z) / hex_size
-	var rf := (2.0 / 3.0 * z) / hex_size
+	var qf := (SQRT3 / 3.0 * x - 1.0 / 3.0 * z) * _inv_hex_size
+	var rf := (2.0 / 3.0 * z) * _inv_hex_size
 	return _axial_round(qf, rf)
+
+
+## Exact pointy-top hex fan sector (0..5) for local offset `(dx, dz)` without `atan2`.
+## Matches `((int(floor((atan2(dz, dx) * (3.0 / PI)) + 0.5)) % 6) + 6) % 6`.
+static func _sector_for_offset(dx: float, dz: float) -> int:
+	var t := dx * INV_SQRT3
+	if dx >= 0.0:
+		if dz < -t:
+			return 5
+		if dz < t:
+			return 0
+		return 1 if dx > 0.0 else (2 if dz > 0.0 else 0)
+	if dz < t:
+		return 4
+	if dz < -t:
+		return 3
+	return 2
 
 
 ## Round fractional axial coords to the nearest cell: round in cube space,

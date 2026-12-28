@@ -330,3 +330,125 @@ func bench_collision_sync_vs_budgeted() -> void:
 	})
 	t_bud.queue_free()
 	await wait_frames(2)
+
+
+func bench_multiword_and_mesh_inference() -> void:
+	# 1. Multi-word (>60 prototypes, use_u60 = false) solver benchmark (76 prototypes)
+	var mods: Array[WfcModule] = []
+	var m_air := WfcModule.new()
+	m_air.id = "air"
+	m_air.is_empty = true
+	m_air.allow_rotations = false
+	m_air.weight = 2.0
+	m_air.pos_x = "open"; m_air.neg_x = "open"
+	m_air.pos_z = "open"; m_air.neg_z = "open"
+	m_air.pos_y = "open"; m_air.neg_y = "open"
+	mods.append(m_air)
+
+	# 19 rotated modules * 4 rotations = 76 + 1 air = 77 prototypes (> 60 -> 3 words)
+	for i in 19:
+		var m := WfcModule.new()
+		m.id = "block_%d" % i
+		m.mesh = BoxMesh.new()
+		m.allow_rotations = true
+		m.weight = 1.0 + float(i % 4) * 0.4
+		var side_a := "open" if (i % 3 != 0) else "wall_%d" % (i % 4)
+		var side_b := "open" if (i % 2 == 0) else "wall_%d" % (i % 4)
+		m.pos_x = side_a
+		m.neg_x = side_b
+		m.pos_z = "open"
+		m.neg_z = side_a
+		m.pos_y = "open"
+		m.neg_y = "open"
+		mods.append(m)
+
+	var ts_mw := WfcTileset.new()
+	ts_mw.cell_size = Vector3(2.0, 2.0, 2.0)
+	ts_mw.modules = mods
+	ts_mw.rebuild_from_modules()
+	assert(ts_mw.prototypes.size() > 60, "multiword tileset must exceed 60 prototypes")
+
+	var terrain_mw := WfcTerrain.new()
+	terrain_mw.tileset = ts_mw
+	terrain_mw.map_size = Vector3i(12, 4, 12)
+	terrain_mw.chunk_size = Vector3i(6, 4, 6)
+	terrain_mw.chunk_overlap = 2
+	terrain_mw.auto_generate = false
+	terrain_mw.generate_collision = false
+	scene_root.add_child(terrain_mw)
+
+	var mw_seeds: Array[int] = [1042, 2077, 777]
+	terrain_mw.seed = mw_seeds[0]
+	assert(terrain_mw.generate_sync(), "multiword warmup failed")
+	var mw_samples: Array[float] = []
+	for s in mw_seeds:
+		terrain_mw.seed = s
+		var t0 := Time.get_ticks_usec()
+		var ok := terrain_mw.generate_sync()
+		mw_samples.append(float(Time.get_ticks_usec() - t0) / 1000.0)
+		assert(ok and terrain_mw.validate_adjacency() == 0)
+	record_samples("wfc_solve_multiword_77p_12x4x12", mw_samples, {
+		"prototypes": ts_mw.prototypes.size(),
+	})
+	terrain_mw.queue_free()
+	await wait_frames(2)
+
+	# 2. Automatic mesh-boundary socket inference benchmark (16 subdivided meshes)
+	var infer_mods: Array[WfcModule] = []
+	for i in 16:
+		var m := WfcModule.new()
+		m.id = "mesh_mod_%d" % i
+		var box := BoxMesh.new()
+		box.size = Vector3(2.0, 2.0 if (i % 2 == 0) else 1.0, 2.0)
+		box.subdivide_width = 3
+		box.subdivide_height = 3
+		box.subdivide_depth = 3
+		m.mesh = box
+		infer_mods.append(m)
+
+	measure_callable("wfc_infer_mesh_sigs_16m", func() -> void:
+		var tags := WfcAdjacencyBuilder.infer_face_signatures_from_meshes(infer_mods, Vector3(2.0, 2.0, 2.0), 0.01)
+		assert(tags.size() == 16)
+	, 1, 5)
+
+
+func bench_solve_vs_visuals_and_validate() -> void:
+	const WfcMapScript := preload("res://addons/terrain_wfc/wfc_map.gd")
+	var ts := DemoTileset.create_terrain_castle_tileset()
+
+	# 1. Pure WfcMap.solve_all() isolated from visuals/collision
+	var solve_samples: Array[float] = []
+	for s in [1042, 2077, 777]:
+		var m = WfcMapScript.new(ts, Vector3i(20, 6, 20), Vector3i(7, 6, 7), 2, s, 16, 6, {})
+		var t0 := Time.get_ticks_usec()
+		var ok: bool = m.solve_all()
+		solve_samples.append(float(Time.get_ticks_usec() - t0) / 1000.0)
+		assert(ok)
+	record_samples("wfc_map_solve_only_20x6x20", solve_samples)
+
+	# 2. Isolated _build_batched_visuals() and validate_adjacency()
+	var terrain := WfcTerrain.new()
+	terrain.tileset = ts
+	terrain.map_size = Vector3i(20, 6, 20)
+	terrain.chunk_size = Vector3i(7, 6, 7)
+	terrain.chunk_overlap = 2
+	terrain.seed = 1042
+	terrain.auto_generate = false
+	terrain.generate_collision = false
+	scene_root.add_child(terrain)
+	assert(terrain.generate_sync(), "wfc visuals setup failed")
+
+	measure_callable("wfc_build_visuals_20x6x20", func() -> void:
+		if terrain._visual_root != null and is_instance_valid(terrain._visual_root):
+			terrain.remove_child(terrain._visual_root)
+			terrain._visual_root.free()
+			terrain._visual_root = null
+		terrain._build_batched_visuals()
+	, 1, 5)
+
+	measure_callable("wfc_validate_adj_20x6x20", func() -> void:
+		assert(terrain.validate_adjacency() == 0)
+	, 1, 5)
+
+	terrain.queue_free()
+	await wait_frames(2)

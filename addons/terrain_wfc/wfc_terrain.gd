@@ -8,6 +8,13 @@ extends Node3D
 const WfcMapScript := preload("wfc_map.gd")
 const WfcAdjacencyBuilderScript := preload("wfc_adjacency_builder.gd")
 
+const _ROT_BASES: Array[Basis] = [
+	Basis(Vector3(1.0, 0.0, 0.0), Vector3(0.0, 1.0, 0.0), Vector3(0.0, 0.0, 1.0)),
+	Basis(Vector3(0.0, 0.0, -1.0), Vector3(0.0, 1.0, 0.0), Vector3(1.0, 0.0, 0.0)),
+	Basis(Vector3(-1.0, 0.0, 0.0), Vector3(0.0, 1.0, 0.0), Vector3(0.0, 0.0, -1.0)),
+	Basis(Vector3(0.0, 0.0, 1.0), Vector3(0.0, 1.0, 0.0), Vector3(-1.0, 0.0, 0.0)),
+]
+
 signal regenerated
 signal chunk_completed(chunk_index: int)
 signal cells_changed(changes: Array)
@@ -346,18 +353,26 @@ func is_building_collision() -> bool:
 func get_cell_prototype(pos: Vector3i) -> WfcPrototype:
 	if _worker_task_id != -1 or _map == null or tileset == null:
 		return null
-	var cell = _map.get_cell(pos)
-	if cell == null or cell.entropy != 1 or cell.collapsed_index < 0:
+	if not _map.in_bounds(pos):
 		return null
-	return tileset.prototypes[cell.collapsed_index]
+	var idx: int = pos.x + _map._size_x * (pos.z + _map._size_z * pos.y)
+	if _map._cell_entropy[idx] != 1:
+		return null
+	var pidx: int = _map._cell_collapsed[idx]
+	if pidx < 0:
+		return null
+	return tileset.prototypes[pidx]
 
 
 ## Computes the local Transform3D for a cell at `pos` with Y-rotation quarter-turns `mesh_rotation` (0..3).
 func get_cell_transform(pos: Vector3i, mesh_rotation: int = 0) -> Transform3D:
 	var csize := tileset.cell_size if tileset != null else Vector3.ONE
-	var center := (Vector3(pos) + Vector3(0.5, 0.5, 0.5)) * csize
-	var basis := Basis(Vector3.UP, float(posmod(mesh_rotation, 4)) * PI * 0.5)
-	return Transform3D(basis, center)
+	var center := Vector3(
+		(float(pos.x) + 0.5) * csize.x,
+		(float(pos.y) + 0.5) * csize.y,
+		(float(pos.z) + 0.5) * csize.z
+	)
+	return Transform3D(_ROT_BASES[mesh_rotation & 3], center)
 
 
 func get_map_size() -> Vector3i:
@@ -387,33 +402,57 @@ func get_stats() -> Dictionary:
 func validate_adjacency() -> int:
 	if _worker_task_id != -1 or _map == null or tileset == null:
 		return -1
-	var bits_per_word: int = WfcMapScript.CellScript.BITS_PER_WORD
-	var nmasks: Array = _map.neighbor_masks
+	var total: int = _map._total_cells
+	var ent_arr: PackedInt32Array = _map._cell_entropy
+	var col_arr: PackedInt32Array = _map._cell_collapsed
+	var neighbor_idx: PackedInt32Array = _map._neighbor_idx
 	var violations := 0
-	for x in _map.size.x:
-		for y in _map.size.y:
-			for z in _map.size.z:
-				var pos := Vector3i(x, y, z)
-				var cell_a = _map.get_cell(pos)
-				if cell_a == null or cell_a.entropy != 1 or cell_a.collapsed_index < 0:
+
+	if _map.use_u60:
+		var neighbor_u60: PackedInt64Array = _map.neighbor_u60
+		for idx in total:
+			if ent_arr[idx] != 1:
+				violations += 1
+				continue
+			var idx_a := col_arr[idx]
+			if idx_a < 0:
+				violations += 1
+				continue
+			var a_base := idx_a * 6
+			var n_base := idx * 6
+			for d in 6:
+				var nidx := neighbor_idx[n_base + d]
+				if nidx < 0:
+					continue
+				if ent_arr[nidx] != 1:
 					violations += 1
 					continue
-				var idx_a: int = cell_a.collapsed_index
-				var proto_masks: Array = nmasks[idx_a]
-				for d in 6:
-					var npos: Vector3i = pos + WfcAdjacencyBuilderScript.DIR_VECTORS[d]
-					if not _map.in_bounds(npos):
-						continue
-					var cell_b = _map.get_cell(npos)
-					if cell_b == null or cell_b.entropy != 1 or cell_b.collapsed_index < 0:
-						violations += 1
-						continue
-					var idx_b: int = cell_b.collapsed_index
-					var mask: PackedInt32Array = proto_masks[d]
-					var w_idx := idx_b / bits_per_word
-					var bit := idx_b % bits_per_word
-					if w_idx >= mask.size() or (mask[w_idx] & (1 << bit)) == 0:
-						violations += 1
+				var idx_b := col_arr[nidx]
+				if idx_b < 0 or (neighbor_u60[a_base + d] & (1 << idx_b)) == 0:
+					violations += 1
+	else:
+		var wc60: int = _map.word_count60
+		var neighbor_mw60: PackedInt64Array = _map.neighbor_mw60
+		for idx in total:
+			if ent_arr[idx] != 1:
+				violations += 1
+				continue
+			var idx_a := col_arr[idx]
+			if idx_a < 0:
+				violations += 1
+				continue
+			var a_base := idx_a * 6 * wc60
+			var n_base := idx * 6
+			for d in 6:
+				var nidx := neighbor_idx[n_base + d]
+				if nidx < 0:
+					continue
+				if ent_arr[nidx] != 1:
+					violations += 1
+					continue
+				var idx_b := col_arr[nidx]
+				if idx_b < 0 or (neighbor_mw60[a_base + d * wc60 + (idx_b / 60)] & (1 << (idx_b % 60))) == 0:
+					violations += 1
 	return violations
 
 
@@ -492,15 +531,31 @@ static func _batch_key(mesh_res: Mesh, cast_shadow: bool) -> int:
 func _build_batched_visuals() -> void:
 	_ensure_visual_root()
 	var mesh_buckets := {}
+	var ent_arr: PackedInt32Array = _map._cell_entropy
+	var col_arr: PackedInt32Array = _map._cell_collapsed
+	var protos: Array[WfcPrototype] = tileset.prototypes
+	var sx: int = _map._size_x
+	var sy: int = _map.size.y
+	var sz: int = _map._size_z
+	var csize := tileset.cell_size
 
-	for x in _map.size.x:
-		for y in _map.size.y:
-			for z in _map.size.z:
-				var pos := Vector3i(x, y, z)
-				var proto := get_cell_prototype(pos)
+	for y in sy:
+		var cy := (float(y) + 0.5) * csize.y
+		var y_off := y * sz
+		for z in sz:
+			var cz := (float(z) + 0.5) * csize.z
+			var row_off := sx * (z + y_off)
+			for x in sx:
+				var idx := x + row_off
+				if ent_arr[idx] != 1:
+					continue
+				var pidx := col_arr[idx]
+				if pidx < 0:
+					continue
+				var proto := protos[pidx]
 				if proto == null or proto.is_empty:
 					continue
-				var xform := get_cell_transform(pos, proto.mesh_rotation)
+				var xform := Transform3D(_ROT_BASES[proto.mesh_rotation & 3], Vector3((float(x) + 0.5) * csize.x, cy, cz))
 				if proto.scene != null:
 					var inst := proto.scene.instantiate()
 					if inst is Node3D:
@@ -587,27 +642,57 @@ func _cook_collision_chunk(c_idx: int) -> void:
 	var c_end: Vector3i = chunk.position + chunk.size
 	var entries: Array = []
 	var total_verts := 0
+	var sx: int = _map._size_x
+	var sz: int = _map._size_z
+	var ent_arr: PackedInt32Array = _map._cell_entropy
+	var col_arr: PackedInt32Array = _map._cell_collapsed
+	var protos: Array[WfcPrototype] = tileset.prototypes
+	var csize: Vector3 = tileset.cell_size
 
 	for x in range(c_start.x, c_end.x):
+		var cx := (float(x) + 0.5) * csize.x
 		for y in range(c_start.y, c_end.y):
+			var cy := (float(y) + 0.5) * csize.y
+			var y_off := y * sz
 			for z in range(c_start.z, c_end.z):
-				var pos := Vector3i(x, y, z)
-				if _collision_visited.has(pos):
+				var cell_idx := x + sx * (z + y_off)
+				if _collision_visited.has(cell_idx):
 					continue
-				_collision_visited[pos] = true
-				var proto := get_cell_prototype(pos)
+				_collision_visited[cell_idx] = true
+				if ent_arr[cell_idx] != 1:
+					continue
+				var pidx := col_arr[cell_idx]
+				if pidx < 0:
+					continue
+				var proto := protos[pidx]
 				if proto == null or proto.is_empty or proto.mesh == null:
 					continue
-				var mesh_faces: PackedVector3Array
-				if _collision_faces_cache.has(proto.mesh):
-					mesh_faces = _collision_faces_cache[proto.mesh]
+				var rot := proto.mesh_rotation & 3
+				var rot_key := (proto.mesh.get_instance_id() << 2) | rot
+				var rot_faces: PackedVector3Array
+				if _collision_faces_cache.has(rot_key):
+					rot_faces = _collision_faces_cache[rot_key]
 				else:
-					mesh_faces = proto.mesh.get_faces()
-					_collision_faces_cache[proto.mesh] = mesh_faces
-				if mesh_faces.is_empty():
+					var base_key := proto.mesh.get_instance_id() << 2
+					var base_faces: PackedVector3Array
+					if _collision_faces_cache.has(base_key):
+						base_faces = _collision_faces_cache[base_key]
+					else:
+						base_faces = proto.mesh.get_faces()
+						_collision_faces_cache[base_key] = base_faces
+					if rot == 0 or base_faces.is_empty():
+						rot_faces = base_faces
+					else:
+						var b := _ROT_BASES[rot]
+						rot_faces = PackedVector3Array()
+						rot_faces.resize(base_faces.size())
+						for j in base_faces.size():
+							rot_faces[j] = b * base_faces[j]
+					_collision_faces_cache[rot_key] = rot_faces
+				if rot_faces.is_empty():
 					continue
-				entries.append([pos, proto.mesh_rotation, mesh_faces])
-				total_verts += mesh_faces.size()
+				entries.append([Vector3(cx, cy, (float(z) + 0.5) * csize.z), rot_faces])
+				total_verts += rot_faces.size()
 
 	if total_verts == 0:
 		return
@@ -616,10 +701,10 @@ func _cook_collision_chunk(c_idx: int) -> void:
 	faces.resize(total_verts)
 	var vi := 0
 	for entry in entries:
-		var xform := get_cell_transform(entry[0], int(entry[1]))
-		var mf: PackedVector3Array = entry[2]
+		var center: Vector3 = entry[0]
+		var mf: PackedVector3Array = entry[1]
 		for j in mf.size():
-			faces[vi] = xform * mf[j]
+			faces[vi] = center + mf[j]
 			vi += 1
 
 	var shape := ConcavePolygonShape3D.new()

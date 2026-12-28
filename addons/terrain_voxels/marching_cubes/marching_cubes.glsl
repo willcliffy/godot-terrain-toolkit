@@ -68,12 +68,17 @@ void main() {
 
 	int start = offsets[cube];
 	int count = lengths[cube];
+	uint tri_count = uint(count / 3);
+	uint base_tri = atomicAdd(counter.count, tri_count);
+	if (base_tri >= p.max_triangles) {
+		return; // Overflow is detected on the CPU by comparing the counter.
+	}
 	vec3 grad_cache[8];
 	uint grad_ready = 0u;
+	uint tri = base_tri;
 	for (int i = 0; i < count; i += 3) {
-		uint tri = atomicAdd(counter.count, 1u);
 		if (tri >= p.max_triangles) {
-			return; // Overflow is detected on the CPU by comparing the counter.
+			return;
 		}
 		for (int j = 0; j < 3; j++) {
 			int edge = lookup.t[start + i + j];
@@ -103,5 +108,6 @@ void main() {
 			normals.v[o + 1u] = nrm.y;
 			normals.v[o + 2u] = nrm.z;
 		}
+		tri += 1u;
 	}
 }

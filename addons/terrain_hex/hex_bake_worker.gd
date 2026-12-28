@@ -9,6 +9,7 @@ const BiomeProfile := preload("hex_biome_profile.gd")
 const FoliageLayer := preload("hex_foliage_layer.gd")
 
 const SQRT3 := 1.7320508
+const INV_SQRT3 := 0.5773502691896257
 const DIRECTIONS: Array[Vector2i] = [
 	Vector2i(1, 0), Vector2i(1, -1), Vector2i(0, -1),
 	Vector2i(-1, 0), Vector2i(-1, 1), Vector2i(0, 1),
@@ -22,6 +23,8 @@ class CancelToken extends RefCounted:
 class Eval extends RefCounted:
 	var snap: Dictionary
 	var hex_size: float
+	var inv_hex_size: float
+	var inv_075_r2: float
 	var chunk_level: int
 	var levels: int
 	var step_height: float
@@ -34,16 +37,24 @@ class Eval extends RefCounted:
 	var terrain_lut: PackedColorArray
 	var biome: Dictionary
 	var zones: Array
+	var zone_grid: Dictionary
+	var clear_zone_grid: Dictionary
+	var zone_cell_inv: float
 	var tree_zones: Array
+	var tree_zone_grid: Dictionary
 	var foliage_layers: Array
 	var lattices: Dictionary
 	var stamps: Dictionary
+	var border_stamps: Dictionary
 	var corner_cache: Dictionary
 	var plain_offsets: PackedVector2Array
 	var has_clearing_zones: bool = true
+	var use_zone_grid: bool = false
+	var use_tree_grid: bool = false
 
 	var height_memo := {}
-	var corners_memo := {} # Vector2i -> PackedFloat32Array(6) for LOD 0 chunk cells
+	var corners_index := {} # Vector2i -> int (base index into corners_flat, stride 6)
+	var corners_flat := PackedFloat32Array()
 	var levels_cache := {}
 	var hs_scratch := PackedFloat32Array([0, 0, 0, 0, 0, 0])
 	var nbr_scratch := PackedFloat32Array([0, 0, 0, 0, 0, 0])
@@ -59,6 +70,8 @@ class Eval extends RefCounted:
 	func _init(p_snap: Dictionary) -> void:
 		snap = p_snap
 		hex_size = snap["hex_size"]
+		inv_hex_size = 1.0 / hex_size
+		inv_075_r2 = 1.0 / (hex_size * hex_size * 0.75)
 		chunk_level = snap["chunk_level"]
 		levels = snap["levels"]
 		step_height = snap["step_height"]
@@ -71,20 +84,41 @@ class Eval extends RefCounted:
 		terrain_lut = snap.get("terrain_lut", PackedColorArray())
 		biome = snap.get("biome", {})
 		zones = snap["zones"]
+		zone_grid = snap.get("zone_grid", {})
+		clear_zone_grid = snap.get("clear_zone_grid", {})
+		zone_cell_inv = float(snap.get("zone_cell_inv", 1.0 / 32.0))
 		tree_zones = snap["tree_zones"]
+		tree_zone_grid = snap.get("tree_zone_grid", {})
 		foliage_layers = snap.get("foliage_layers", [])
 		lattices = snap["lattices"]
 		stamps = snap["stamps"]
+		border_stamps = snap.get("border_stamps", {})
 		corner_cache = snap["corner_cache"].duplicate()
 		plain_offsets = corner_offsets(hex_size, 0.0)
+		use_zone_grid = not zone_grid.is_empty()
+		use_tree_grid = not tree_zone_grid.is_empty()
 
 	func axial_to_world(q: int, r: int) -> Vector2:
 		return Vector2(hex_size * (SQRT3 * q + (SQRT3 / 2.0) * r), hex_size * 1.5 * r)
 
 	func world_to_axial(x: float, z: float) -> Vector2i:
-		var qf := (SQRT3 / 3.0 * x - 1.0 / 3.0 * z) / hex_size
-		var rf := (2.0 / 3.0 * z) / hex_size
+		var qf := (SQRT3 / 3.0 * x - 1.0 / 3.0 * z) * inv_hex_size
+		var rf := (2.0 / 3.0 * z) * inv_hex_size
 		return _axial_round(qf, rf)
+
+	static func _sector_for_offset(dx: float, dz: float) -> int:
+		var t := dx * INV_SQRT3
+		if dx >= 0.0:
+			if dz < -t:
+				return 5
+			if dz < t:
+				return 0
+			return 1 if dx > 0.0 else (2 if dz > 0.0 else 0)
+		if dz < t:
+			return 4
+		if dz < -t:
+			return 3
+		return 2
 
 	func _axial_round(qf: float, rf: float) -> Vector2i:
 		var xf := qf
@@ -208,58 +242,82 @@ class Eval extends RefCounted:
 		var weight_sum := 0.0
 		var target_sum := 0.0
 		blend_target = 0.0
-		for z: Dictionary in zones:
-			var wt := _zone_weight_and_target(p, z)
-			var w := wt.x
-			if w <= 0.0:
-				continue
-			if w > best_w:
-				best_w = w
-			var qw := w * w
-			weight_sum += qw
-			target_sum += qw * wt.y
+		if use_zone_grid:
+			var gkey := Vector2i(floori(p.x * zone_cell_inv), floori(p.y * zone_cell_inv))
+			var zids = zone_grid.get(gkey)
+			if zids == null:
+				return 0.0
+			for zi: int in zids:
+				var wt := _zone_weight_and_target(p, zones[zi])
+				var w := wt.x
+				if w <= 0.0:
+					continue
+				if w > best_w:
+					best_w = w
+				var qw := w * w
+				weight_sum += qw
+				target_sum += qw * wt.y
+		else:
+			for z: Dictionary in zones:
+				var wt := _zone_weight_and_target(p, z)
+				var w := wt.x
+				if w <= 0.0:
+					continue
+				if w > best_w:
+					best_w = w
+				var qw := w * w
+				weight_sum += qw
+				target_sum += qw * wt.y
 		if weight_sum > 0.0:
 			blend_target = target_sum / weight_sum
 		return best_w
 
+	func _zone_clears_point(p: Vector2, z: Dictionary) -> bool:
+		if not bool(z.get("clear_foliage", true)):
+			return false
+		if z["kind"] == &"flatten":
+			var bounds: Rect2 = z["bounds"]
+			if not bounds.has_point(p):
+				return false
+			var thresh := float(z["falloff"]) * 0.5
+			var d := 0.0
+			if z["shape"] == 0:
+				var c: Vector2 = z["center"]
+				d = maxf(c.distance_to(p) - float(z["radius"]), 0.0)
+			else:
+				d = _rect_distance(p, z)
+			return d <= thresh
+		var pts: PackedVector2Array = z["points"]
+		if pts.size() < 2:
+			return false
+		var half := float(z["road_width"]) * 0.5
+		var falloff := float(z["falloff"])
+		var inf_bounds: Rect2 = z.get("influence_bounds", (z["bounds"] as Rect2).grow(half + falloff))
+		if not inf_bounds.has_point(p):
+			return false
+		var thresh := half + falloff * 0.5
+		var seg_grid: Dictionary = z.get("seg_grid", {})
+		if not seg_grid.is_empty():
+			var res := _closest_polyline_grid(p, pts, z["offsets"], seg_grid, float(z.get("seg_cell_inv", 1.0 / 16.0)))
+			return res.x <= thresh
+		var res := _closest_polyline(p, pts, z["offsets"])
+		return res.x <= thresh
+
 	func _is_foliage_cleared(p: Vector2) -> bool:
 		if not has_clearing_zones:
 			return false
-		for z: Dictionary in zones:
-			if not bool(z.get("clear_foliage", true)):
-				continue
-			if z["kind"] == &"flatten":
-				var bounds: Rect2 = z["bounds"]
-				if not bounds.has_point(p):
-					continue
-				var thresh := float(z["falloff"]) * 0.5
-				var d := 0.0
-				if z["shape"] == 0:
-					var c: Vector2 = z["center"]
-					d = maxf(c.distance_to(p) - float(z["radius"]), 0.0)
-				else:
-					d = _rect_distance(p, z)
-				if d <= thresh:
+		if use_zone_grid:
+			var gkey := Vector2i(floori(p.x * zone_cell_inv), floori(p.y * zone_cell_inv))
+			var zids = clear_zone_grid.get(gkey)
+			if zids == null:
+				return false
+			for zi: int in zids:
+				if _zone_clears_point(p, zones[zi]):
 					return true
-			else:
-				var pts: PackedVector2Array = z["points"]
-				if pts.size() < 2:
-					continue
-				var half := float(z["road_width"]) * 0.5
-				var falloff := float(z["falloff"])
-				var inf_bounds: Rect2 = z.get("influence_bounds", (z["bounds"] as Rect2).grow(half + falloff))
-				if not inf_bounds.has_point(p):
-					continue
-				var thresh := half + falloff * 0.5
-				var seg_grid: Dictionary = z.get("seg_grid", {})
-				if not seg_grid.is_empty():
-					var res := _closest_polyline_grid(p, pts, z["offsets"], seg_grid, float(z.get("seg_cell_inv", 1.0 / 16.0)))
-					if res.x <= thresh:
-						return true
-				else:
-					var res := _closest_polyline(p, pts, z["offsets"])
-					if res.x <= thresh:
-						return true
+			return false
+		for z: Dictionary in zones:
+			if _zone_clears_point(p, z):
+				return true
 		return false
 
 	static func _closest_polyline_grid(
@@ -376,9 +434,16 @@ class Eval extends RefCounted:
 		return BiomeProfile.default_elevation_color(t)
 
 	func _cell_corner_heights(coord: Vector2i) -> PackedFloat32Array:
-		var cached = corners_memo.get(coord)
-		if cached != null:
-			return cached
+		var slot = corners_index.get(coord)
+		if slot != null:
+			var b: int = slot
+			hs_scratch[0] = corners_flat[b]
+			hs_scratch[1] = corners_flat[b + 1]
+			hs_scratch[2] = corners_flat[b + 2]
+			hs_scratch[3] = corners_flat[b + 3]
+			hs_scratch[4] = corners_flat[b + 4]
+			hs_scratch[5] = corners_flat[b + 5]
+			return hs_scratch
 		if not smooth:
 			hs_scratch.fill(float(level_at(coord)) * step_height)
 			return hs_scratch
@@ -459,6 +524,26 @@ class Eval extends RefCounted:
 		return vi
 
 	func _is_tree_skipped(w: Vector2) -> bool:
+		if tree_zones.is_empty():
+			return false
+		if use_tree_grid:
+			var gkey := Vector2i(floori(w.x * zone_cell_inv), floori(w.y * zone_cell_inv))
+			var tids = tree_zone_grid.get(gkey)
+			if tids == null:
+				return false
+			for ti: int in tids:
+				var z: Dictionary = tree_zones[ti]
+				var bounds: Rect2 = z["bounds"]
+				if not bounds.has_point(w):
+					continue
+				if z["shape"] == 0:
+					var c: Vector2 = z["center"]
+					if c.distance_to(w) <= float(z["radius"]):
+						return true
+				else:
+					if _rect_distance(w, z) <= 0.0:
+						return true
+			return false
 		for z: Dictionary in tree_zones:
 			var bounds: Rect2 = z["bounds"]
 			if not bounds.has_point(w):
@@ -472,6 +557,41 @@ class Eval extends RefCounted:
 					return true
 		return false
 
+	## Height-only fast path at world (x, z) (skips normal cross product & normalize).
+	func surface_height_only(x: float, z: float) -> float:
+		var coord := world_to_axial(x, z)
+		if not smooth:
+			return float(level_at(coord)) * step_height
+		var c := axial_to_world(coord.x, coord.y)
+		var offs := plain_offsets
+		var hs := _cell_corner_heights(coord)
+		var center_h := (hs[0] + hs[1] + hs[2] + hs[3] + hs[4] + hs[5]) * (1.0 / 6.0)
+		var dx := x - c.x
+		var dz := z - c.y
+		var t_s := dx * INV_SQRT3
+		var sector: int
+		if dx >= 0.0:
+			if dz < -t_s:
+				sector = 5
+			elif dz < t_s:
+				sector = 0
+			else:
+				sector = 1 if dx > 0.0 else (2 if dz > 0.0 else 0)
+		elif dz < t_s:
+			sector = 4
+		elif dz < -t_s:
+			sector = 3
+		else:
+			sector = 2
+		var k1 := (sector + 1) % 6
+		var o2 := offs[sector]
+		var o1 := offs[k1]
+		var d20 := dx * o2.x + dz * o2.y
+		var d21 := dx * o1.x + dz * o1.y
+		var w1 := (d20 - 0.5 * d21) * inv_075_r2
+		var w2 := (d21 - 0.5 * d20) * inv_075_r2
+		return (1.0 - w1 - w2) * center_h + w1 * hs[sector] + w2 * hs[k1]
+
 	## Returns Vector4(normal.x, normal.y, normal.z, height_y) at world (x, z).
 	func surface_normal_and_height(x: float, z: float) -> Vector4:
 		var coord := world_to_axial(x, z)
@@ -483,16 +603,28 @@ class Eval extends RefCounted:
 		var center_h := (hs[0] + hs[1] + hs[2] + hs[3] + hs[4] + hs[5]) * (1.0 / 6.0)
 		var dx := x - c.x
 		var dz := z - c.y
-		var sector := int(floor((atan2(dz, dx) * (3.0 / PI)) + 0.5))
-		sector = ((sector % 6) + 6) % 6
+		var t_s := dx * INV_SQRT3
+		var sector: int
+		if dx >= 0.0:
+			if dz < -t_s:
+				sector = 5
+			elif dz < t_s:
+				sector = 0
+			else:
+				sector = 1 if dx > 0.0 else (2 if dz > 0.0 else 0)
+		elif dz < t_s:
+			sector = 4
+		elif dz < -t_s:
+			sector = 3
+		else:
+			sector = 2
 		var k1 := (sector + 1) % 6
 		var o2 := offs[sector]
 		var o1 := offs[k1]
 		var d20 := dx * o2.x + dz * o2.y
 		var d21 := dx * o1.x + dz * o1.y
-		var inv_r2 := 1.0 / (hex_size * hex_size * 0.75)
-		var w1 := (d20 - 0.5 * d21) * inv_r2
-		var w2 := (d21 - 0.5 * d20) * inv_r2
+		var w1 := (d20 - 0.5 * d21) * inv_075_r2
+		var w2 := (d21 - 0.5 * d20) * inv_075_r2
 		var h := (1.0 - w1 - w2) * center_h + w1 * hs[sector] + w2 * hs[k1]
 		var nrm := Vector3(o1.x, hs[k1] - center_h, o1.y).cross(Vector3(o2.x, hs[sector] - center_h, o2.y))
 		if nrm.length_squared() < 1e-12:
@@ -515,6 +647,10 @@ class Eval extends RefCounted:
 			return {"cancelled": true, "key": key}
 
 		var origin := axial_to_world(center.x, center.y)
+		if use_zone_grid:
+			has_clearing_zones = not clear_zone_grid.is_empty()
+			return _bake_culled(center, lod, origin, cancel_token)
+
 		var reach := _chunk_reach(lod)
 		var chunk_bounds := Rect2(origin - Vector2(reach, reach), Vector2(reach * 2.0, reach * 2.0))
 
@@ -552,22 +688,42 @@ class Eval extends RefCounted:
 		_out_normals = PackedVector3Array()
 		_out_colors = PackedColorArray()
 
+		var do_skirt := has_lods and skirt_depth > 0.0
+		var bstamp: Dictionary = border_stamps.get(chunk_level, {}) if do_skirt else {}
+		var skirt_vcount: int = int(bstamp.get("edge_count", 0)) * 6 if not bstamp.is_empty() else 0
+		var playable_vert_count := 0
+		var skirt_cells: Array[Vector2i] = []
+		var skirt_offs := PackedVector2Array()
+		var skirt_L: Dictionary = lattices[lod] if do_skirt else {}
+
 		if lod <= 0:
 			var cells := chunk_cells(center)
 			for coord in cells:
 				levels_cache[coord] = _eval_cell_level_and_height(coord)
 			var offs := plain_offsets
 			var top_vcount := cells.size() * 18
-			_out_verts.resize(top_vcount)
-			_out_normals.resize(top_vcount)
-			_out_colors.resize(top_vcount)
+			var pre_total := top_vcount + (skirt_vcount if smooth else 0)
+			_out_verts.resize(pre_total)
+			_out_normals.resize(pre_total)
+			_out_colors.resize(pre_total)
+			if smooth:
+				corners_flat.resize(cells.size() * 6)
 			var vi := 0
+			var ci := 0
 			for coord in cells:
 				var cl := axial_to_world(coord.x, coord.y) - origin
 				var col := _cell_color(coord)
 				var hs := _cell_corner_heights(coord)
 				if smooth:
-					corners_memo[coord] = hs.duplicate()
+					var base_c := ci * 6
+					corners_index[coord] = base_c
+					corners_flat[base_c] = hs[0]
+					corners_flat[base_c + 1] = hs[1]
+					corners_flat[base_c + 2] = hs[2]
+					corners_flat[base_c + 3] = hs[3]
+					corners_flat[base_c + 4] = hs[4]
+					corners_flat[base_c + 5] = hs[5]
+					ci += 1
 				vi = _emit_top_fan_indexed(vi, cl, offs, hs, col)
 			if not smooth:
 				for coord in cells:
@@ -587,62 +743,112 @@ class Eval extends RefCounted:
 						var outward := Vector3(mid.x, 0.0, mid.y)
 						HexGeometry.add_face_static(_out_verts, _out_normals, _out_colors, col, a_top, a_bot, b_top, outward)
 						HexGeometry.add_face_static(_out_verts, _out_normals, _out_colors, col, b_top, a_bot, b_bot, outward)
+				playable_vert_count = _out_verts.size()
+				if do_skirt and skirt_vcount > 0:
+					_out_verts.resize(playable_vert_count + skirt_vcount)
+					_out_normals.resize(playable_vert_count + skirt_vcount)
+					_out_colors.resize(playable_vert_count + skirt_vcount)
+			else:
+				playable_vert_count = top_vcount
+			skirt_cells = cells
+			skirt_offs = offs
 		else:
 			var L: Dictionary = lattices[lod]
 			var w_stride := axial_to_world(L.la, L.lc)
 			var offs := corner_offsets(w_stride.length() / SQRT3, atan2(w_stride.y, w_stride.x))
 			var mcells := macro_cells(center, lod)
+			# Evaluate level + height together once per macro-cell so _cell_color() never recomputes noise/zones.
+			for p in mcells:
+				levels_cache[p] = _eval_cell_level_and_height(p)
 			var top_vcount := mcells.size() * 18
-			_out_verts.resize(top_vcount)
-			_out_normals.resize(top_vcount)
-			_out_colors.resize(top_vcount)
+			_out_verts.resize(top_vcount + skirt_vcount)
+			_out_normals.resize(top_vcount + skirt_vcount)
+			_out_colors.resize(top_vcount + skirt_vcount)
 			var vi := 0
 			for p in mcells:
 				var cl := axial_to_world(p.x, p.y) - origin
 				var col := _cell_color(p)
 				vi = _emit_top_fan_indexed(vi, cl, offs, _macro_corner_heights(p, L), col)
-
-		var playable_vert_count := _out_verts.size()
+			playable_vert_count = top_vcount
+			skirt_cells = mcells
+			skirt_offs = offs
+			skirt_L = L
 
 		if cancel_token != null and cancel_token.cancelled:
 			return {"cancelled": true, "key": key}
 
-		if has_lods and skirt_depth > 0.0:
-			var L: Dictionary = lattices[lod]
-			var w_stride := axial_to_world(L.la, L.lc)
-			var size_s := hex_size if lod <= 0 else w_stride.length() / SQRT3
-			var theta_s := 0.0 if lod <= 0 else atan2(w_stride.y, w_stride.x)
-			var offs := corner_offsets(size_s, theta_s)
-			var cells := macro_cells(center, lod)
-			var member := {}
-			for p in cells:
-				member[p] = true
-			for p in cells:
-				var border_mask := 0
-				for k in 6:
-					var ed: Vector2i = DIRECTIONS[(6 - k) % 6]
-					var noff := Vector2i(L.la * ed.x + L.lb * ed.y, L.lc * ed.x + L.ld * ed.y)
-					if not member.has(p + noff):
-						border_mask |= 1 << k
-				if border_mask == 0:
-					continue
-				var hs := _cell_corner_heights(p) if lod <= 0 else _macro_corner_heights(p, L)
-				var cl := axial_to_world(p.x, p.y) - origin
-				var col := _cell_color(p)
-				for k in 6:
-					if (border_mask & (1 << k)) == 0:
+		if do_skirt:
+			if not bstamp.is_empty():
+				var b_indices: PackedInt32Array = bstamp["indices"]
+				var b_masks: PackedByteArray = bstamp["masks"]
+				var sdepth := skirt_depth
+				var svi := playable_vert_count
+				for bi in b_indices.size():
+					var p := skirt_cells[b_indices[bi]]
+					var border_mask := int(b_masks[bi])
+					var hs := _cell_corner_heights(p) if lod <= 0 else _macro_corner_heights(p, skirt_L)
+					var cl := axial_to_world(p.x, p.y) - origin
+					var col := _cell_color(p)
+					for k in 6:
+						if (border_mask & (1 << k)) == 0:
+							continue
+						var k1 := (k + 1) % 6
+						var h_k := hs[k]
+						var h_n := hs[k1]
+						var ok := skirt_offs[k]
+						var ok1 := skirt_offs[k1]
+						var a_top := Vector3(cl.x + ok.x, h_k, cl.y + ok.y)
+						var b_top := Vector3(cl.x + ok1.x, h_n, cl.y + ok1.y)
+						var a_bot := Vector3(a_top.x, h_k - sdepth, a_top.z)
+						var b_bot := Vector3(b_top.x, h_n - sdepth, b_top.z)
+						var mid_x := ok.x + ok1.x
+						var mid_z := ok.y + ok1.y
+						var nrm := (a_bot - a_top).cross(b_top - a_top)
+						if nrm.x * mid_x + nrm.z * mid_z < 0.0:
+							var u := (-nrm).normalized()
+							_out_verts[svi] = a_top; _out_verts[svi + 1] = a_bot; _out_verts[svi + 2] = b_top
+							_out_verts[svi + 3] = b_top; _out_verts[svi + 4] = a_bot; _out_verts[svi + 5] = b_bot
+							_out_normals[svi] = u; _out_normals[svi + 1] = u; _out_normals[svi + 2] = u
+							_out_normals[svi + 3] = u; _out_normals[svi + 4] = u; _out_normals[svi + 5] = u
+						else:
+							var u := nrm.normalized()
+							_out_verts[svi] = a_top; _out_verts[svi + 1] = b_top; _out_verts[svi + 2] = a_bot
+							_out_verts[svi + 3] = b_top; _out_verts[svi + 4] = b_bot; _out_verts[svi + 5] = a_bot
+							_out_normals[svi] = u; _out_normals[svi + 1] = u; _out_normals[svi + 2] = u
+							_out_normals[svi + 3] = u; _out_normals[svi + 4] = u; _out_normals[svi + 5] = u
+						_out_colors[svi] = col; _out_colors[svi + 1] = col; _out_colors[svi + 2] = col
+						_out_colors[svi + 3] = col; _out_colors[svi + 4] = col; _out_colors[svi + 5] = col
+						svi += 6
+			else:
+				var member := {}
+				for p in skirt_cells:
+					member[p] = true
+				for p in skirt_cells:
+					var border_mask := 0
+					for k in 6:
+						var ed: Vector2i = DIRECTIONS[(6 - k) % 6]
+						var noff := Vector2i(skirt_L.la * ed.x + skirt_L.lb * ed.y, skirt_L.lc * ed.x + skirt_L.ld * ed.y)
+						if not member.has(p + noff):
+							border_mask |= 1 << k
+					if border_mask == 0:
 						continue
-					var k1 := (k + 1) % 6
-					var h_k := hs[k]
-					var h_n := hs[k1]
-					var a_top := Vector3(cl.x + offs[k].x, h_k, cl.y + offs[k].y)
-					var b_top := Vector3(cl.x + offs[k1].x, h_n, cl.y + offs[k1].y)
-					var a_bot := Vector3(a_top.x, h_k - skirt_depth, a_top.z)
-					var b_bot := Vector3(b_top.x, h_n - skirt_depth, b_top.z)
-					var mid := (offs[k] + offs[k1]) * 0.5
-					var outward := Vector3(mid.x, 0.0, mid.y)
-					HexGeometry.add_face_static(_out_verts, _out_normals, _out_colors, col, a_top, a_bot, b_top, outward)
-					HexGeometry.add_face_static(_out_verts, _out_normals, _out_colors, col, b_top, a_bot, b_bot, outward)
+					var hs := _cell_corner_heights(p) if lod <= 0 else _macro_corner_heights(p, skirt_L)
+					var cl := axial_to_world(p.x, p.y) - origin
+					var col := _cell_color(p)
+					for k in 6:
+						if (border_mask & (1 << k)) == 0:
+							continue
+						var k1 := (k + 1) % 6
+						var h_k := hs[k]
+						var h_n := hs[k1]
+						var a_top := Vector3(cl.x + skirt_offs[k].x, h_k, cl.y + skirt_offs[k].y)
+						var b_top := Vector3(cl.x + skirt_offs[k1].x, h_n, cl.y + skirt_offs[k1].y)
+						var a_bot := Vector3(a_top.x, h_k - skirt_depth, a_top.z)
+						var b_bot := Vector3(b_top.x, h_n - skirt_depth, b_top.z)
+						var mid := (skirt_offs[k] + skirt_offs[k1]) * 0.5
+						var outward := Vector3(mid.x, 0.0, mid.y)
+						HexGeometry.add_face_static(_out_verts, _out_normals, _out_colors, col, a_top, a_bot, b_top, outward)
+						HexGeometry.add_face_static(_out_verts, _out_normals, _out_colors, col, b_top, a_bot, b_bot, outward)
 
 		if cancel_token != null and cancel_token.cancelled:
 			return {"cancelled": true, "key": key}
@@ -764,20 +970,22 @@ class Eval extends RefCounted:
 		else:
 			cells = chunk_cells(center)
 
+		var need_normal := check_slope or align_normal
 		for coord in cells:
 			var w := axial_to_world(coord.x, coord.y)
 			for s_idx in samples:
 				var sample_seed := seed_base + s_idx * 997
-				var h := Eval.eval_tree_hash(coord, sample_seed)
-				var jitter := Vector2(h.x - 0.5, h.y - 0.5) * jitter_span
-				var pos := w + jitter
+				var hx := _eval_hash01(coord.x, coord.y, sample_seed)
+				var hy := _eval_hash01(coord.x, coord.y, sample_seed + 101)
+				var pos := Vector2(w.x + (hx - 0.5) * jitter_span, w.y + (hy - 0.5) * jitter_span)
 
 				var eff_density := base_density * FoliageLayer.radial_fade_from_snapshot(layer_snap, pos)
 				if respect_frontier:
 					eff_density *= BiomeProfile.frontier_density_from_snapshot(biome, pos)
 				if eff_density <= 0.0:
 					continue
-				eff_density = minf(eff_density, 1.0)
+				if eff_density > 1.0:
+					eff_density = 1.0
 
 				var roll: float
 				if active_noise != null:
@@ -793,18 +1001,29 @@ class Eval extends RefCounted:
 				if respect_flatten and not zones.is_empty() and _is_foliage_cleared(pos):
 					continue
 
-				var sn := surface_normal_and_height(pos.x, pos.y)
-				var y := sn.w
-				if y < min_h or y > max_h:
-					continue
-				if check_slope and sn.y < min_ny:
-					continue
+				var y: float
+				var nrm_v := Vector3.UP
+				if need_normal:
+					var sn := surface_normal_and_height(pos.x, pos.y)
+					y = sn.w
+					if y < min_h or y > max_h:
+						continue
+					if check_slope and sn.y < min_ny:
+						continue
+					if align_normal:
+						nrm_v = Vector3(sn.x, sn.y, sn.z)
+				else:
+					y = surface_height_only(pos.x, pos.y)
+					if y < min_h or y > max_h:
+						continue
 
-				var yaw := h.z * TAU
-				var sc := lerpf(scale_range.x, scale_range.y, h.w)
+				var hz := _eval_hash01(coord.x, coord.y, sample_seed + 202)
+				var hw := _eval_hash01(coord.x, coord.y, sample_seed + 303)
+				var yaw := hz * TAU
+				var sc := lerpf(scale_range.x, scale_range.y, hw)
 				var basis_t: Basis
 				if align_normal:
-					basis_t = Eval.align_basis_to_normal(Vector3(sn.x, sn.y, sn.z), yaw, sc)
+					basis_t = Eval.align_basis_to_normal(nrm_v, yaw, sc)
 				else:
 					basis_t = Basis(Vector3.UP, yaw).scaled(Vector3(sc, sc, sc))
 				out.append(Transform3D(basis_t, Vector3(pos.x - origin.x, y + y_comp, pos.y - origin.y)))

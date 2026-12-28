@@ -6,6 +6,7 @@ uniform sampler2D heightmap : filter_linear_mipmap, repeat_enable;
 uniform float height_scale = 28.0;
 uniform float height_offset = 0.0;
 uniform float world_uv_scale = 0.0025;
+uniform vec2 inv_heightmap_size = vec2(0.0);
 uniform bool debug_lod_rings = false;
 
 // Biome & slope shading palette
@@ -51,7 +52,9 @@ void vertex() {
 
 void fragment() {
 	vec2 hm_uv = v_world_xz * world_uv_scale;
-	vec2 eps_uv = 1.0 / vec2(max(textureSize(heightmap, 0), ivec2(1)));
+	vec2 eps_uv = inv_heightmap_size.x > 0.0
+		? inv_heightmap_size
+		: 1.0 / vec2(max(textureSize(heightmap, 0), ivec2(1)));
 	vec2 eps_world = eps_uv / max(world_uv_scale, 1e-6);
 
 	float hL = texture(heightmap, hm_uv - vec2(eps_uv.x, 0.0)).r * height_scale;
